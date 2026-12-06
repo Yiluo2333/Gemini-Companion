@@ -28,7 +28,7 @@ import { HotkeyBindReport, HotkeySlotStatus, PromptTemplate, ThemeMode } from ".
 
 type HotkeySlotKey = "toggle" | "capture" | "selection";
 
-const CURRENT_APP_VERSION = "0.2.1";
+const CURRENT_APP_VERSION = "0.2.2";
 const GITHUB_REPO_URL = "https://github.com/Yiluo2333/Gemini-Companion";
 const GITHUB_RELEASES_URL = "https://github.com/Yiluo2333/Gemini-Companion/releases";
 const GITHUB_LATEST_API_URL =

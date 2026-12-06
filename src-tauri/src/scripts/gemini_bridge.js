@@ -642,15 +642,207 @@
     return next;
   }
 
-  function extractLViewFromNgContext(ctx) {
-    if (!ctx) return null;
+  let cachedAngularLViewMap = null;
+
+  function isMapLike(v) {
+    return Boolean(
+      v &&
+        typeof v === "object" &&
+        typeof v.get === "function" &&
+        typeof v.entries === "function" &&
+        typeof v.values === "function" &&
+        typeof v.size === "number"
+    );
+  }
+
+  function findAngularLViewMap() {
+    if (isMapLike(cachedAngularLViewMap) && cachedAngularLViewMap.size > 0) {
+      return cachedAngularLViewMap;
+    }
+    const namespaces = [];
+    if (window.default_BardChatUi && typeof window.default_BardChatUi === "object") {
+      namespaces.push(window.default_BardChatUi);
+    }
+    for (const k of Object.keys(window)) {
+      if ((k.startsWith("default_") || k === "_") && k !== "default_BardChatUi") {
+        try {
+          const ns = window[k];
+          if (ns && typeof ns === "object") namespaces.push(ns);
+        } catch {
+          // ignore
+        }
+      }
+    }
+    for (const ns of namespaces) {
+      for (const key of Object.keys(ns)) {
+        let val;
+        try {
+          val = ns[key];
+        } catch {
+          continue;
+        }
+        if (!isMapLike(val) || val.size === 0) continue;
+        const firstEntry = val.entries().next().value;
+        if (
+          firstEntry &&
+          typeof firstEntry[0] === "number" &&
+          Array.isArray(firstEntry[1]) &&
+          firstEntry[1].length >= 15 &&
+          typeof firstEntry[1][1] === "object"
+        ) {
+          cachedAngularLViewMap = val;
+          return val;
+        }
+      }
+    }
+    return null;
+  }
+
+  function extractLViewFromNgContext(ctx, lViewMap) {
+    if (ctx == null) return null;
+    if (typeof ctx === "number" && isMapLike(lViewMap)) {
+      const mapped = lViewMap.get(ctx);
+      return Array.isArray(mapped) ? mapped : null;
+    }
     if (Array.isArray(ctx)) return ctx;
     if (typeof ctx === "object" && Array.isArray(ctx.lView)) return ctx.lView;
     return null;
   }
 
-  function findBardModeSwitcherComponent() {
-    if (isNotebookHost || typeof document.querySelectorAll !== "function") return null;
+  function extractModeSwitcherFromLView(lView) {
+    if (!Array.isArray(lView)) return null;
+    const ctx8 = lView[8];
+    if (
+      ctx8 &&
+      typeof ctx8 === "object" &&
+      !Array.isArray(ctx8) &&
+      ctx8.bardModeService &&
+      typeof ctx8.startNewConversation === "function"
+    ) {
+      return ctx8;
+    }
+    let fallback = null;
+    const limit = Math.min(lView.length, 90);
+    for (let i = 0; i < limit; i++) {
+      const slot = lView[i];
+      if (!slot || typeof slot !== "object") continue;
+      if (Array.isArray(slot)) {
+        const subCtx = slot[8];
+        if (
+          subCtx &&
+          typeof subCtx === "object" &&
+          !Array.isArray(subCtx) &&
+          subCtx.bardModeService &&
+          typeof subCtx.startNewConversation === "function"
+        ) {
+          return subCtx;
+        }
+        continue;
+      }
+      if (typeof Node !== "undefined" && slot instanceof Node) continue;
+      if (slot.bardModeService && typeof slot.bardModeService === "object") {
+        if (typeof slot.startNewConversation === "function") return slot;
+        if (!fallback) fallback = slot;
+      }
+    }
+    return fallback;
+  }
+
+  function findAngularZone(hostEl) {
+    const candidates = [];
+    if (hostEl) {
+      candidates.push(hostEl);
+      if (typeof hostEl.querySelectorAll === "function") {
+        candidates.push(
+          ...Array.from(hostEl.querySelectorAll("button, [tabindex], div")).slice(0, 14)
+        );
+      }
+    }
+    if (typeof document.querySelectorAll === "function") {
+      candidates.push(...Array.from(document.querySelectorAll("button")).slice(0, 16));
+    }
+    for (const el of candidates) {
+      if (!el || typeof el !== "object") continue;
+      let props = [];
+      try {
+        props = Object.getOwnPropertyNames(el);
+      } catch {
+        continue;
+      }
+      for (const prop of props) {
+        if (!prop.startsWith("__zone_symbol__")) continue;
+        let tasks;
+        try {
+          tasks = el[prop];
+        } catch {
+          continue;
+        }
+        if (!Array.isArray(tasks)) continue;
+        for (const t of tasks) {
+          if (
+            t &&
+            t.zone &&
+            typeof t.zone.run === "function" &&
+            t.zone.name === "angular"
+          ) {
+            return t.zone;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  function runInAngularZone(entry, fn) {
+    const zone = entry && entry.angularZone;
+    if (zone && typeof zone.run === "function") {
+      return zone.run(fn);
+    }
+    return fn();
+  }
+
+  function findBardModeSwitcherEntry() {
+    if (isNotebookHost) return null;
+    const lViewMap = findAngularLViewMap();
+
+    // 1. Direct scan of Angular 18+ LView registry Map (window.default_BardChatUi.<vFc>)
+    if (lViewMap) {
+      const matches = [];
+      for (const lv of lViewMap.values()) {
+        if (!Array.isArray(lv) || lv.length < 10) continue;
+        const ctx = lv[8];
+        if (
+          ctx &&
+          typeof ctx === "object" &&
+          !Array.isArray(ctx) &&
+          ctx.bardModeService &&
+          typeof ctx.bardModeService === "object" &&
+          typeof ctx.startNewConversation === "function"
+        ) {
+          const hostNode = lv[0] && typeof lv[0] === "object" ? lv[0] : null;
+          matches.push({ comp: ctx, hostEl: hostNode });
+        }
+      }
+      if (matches.length > 0) {
+        matches.sort((a, b) => {
+          const aConn = a.hostEl ? a.hostEl.isConnected !== false : false;
+          const bConn = b.hostEl ? b.hostEl.isConnected !== false : false;
+          if (aConn !== bConn) return Number(bConn) - Number(aConn);
+          const aVis = a.hostEl ? isElementVisible(a.hostEl) : false;
+          const bVis = b.hostEl ? isElementVisible(b.hostEl) : false;
+          return Number(bVis) - Number(aVis);
+        });
+        const best = matches[0];
+        return {
+          comp: best.comp,
+          hostEl: best.hostEl,
+          angularZone: findAngularZone(best.hostEl),
+        };
+      }
+    }
+
+    // 2. Host & descendant __ngContext__ lookup (handles numeric IDs, inline LView arrays & window.ng)
+    if (typeof document.querySelectorAll !== "function") return null;
     const hosts = Array.from(document.querySelectorAll("bard-mode-switcher"));
     if (hosts.length === 0) return null;
     hosts.sort((a, b) => Number(isElementVisible(b)) - Number(isElementVisible(a)));
@@ -661,53 +853,66 @@
         if (window.ng && typeof window.ng.getComponent === "function") {
           const direct = window.ng.getComponent(hostEl);
           if (direct && typeof direct === "object" && direct.bardModeService) {
-            return direct;
+            return {
+              comp: direct,
+              hostEl,
+              angularZone: findAngularZone(hostEl),
+            };
           }
         }
       } catch {
         // ignore
       }
 
-      const propNames = Object.getOwnPropertyNames(hostEl).filter(
-        (k) => k === "__ngContext__" || k.includes("ngContext")
-      );
-      if (!propNames.includes("__ngContext__") && "__ngContext__" in hostEl) {
-        propNames.unshift("__ngContext__");
+      const probeNodes = [hostEl];
+      if (typeof hostEl.querySelectorAll === "function") {
+        probeNodes.push(...Array.from(hostEl.querySelectorAll("*")).slice(0, 16));
       }
 
       let fallbackCandidate = null;
-      for (const prop of propNames) {
-        let lView = null;
-        try {
-          lView = extractLViewFromNgContext(hostEl[prop]);
-        } catch {
-          lView = null;
+      for (const node of probeNodes) {
+        if (!node) continue;
+        const propNames = Object.getOwnPropertyNames(node).filter(
+          (k) => k === "__ngContext__" || k.includes("ngContext")
+        );
+        if (!propNames.includes("__ngContext__") && "__ngContext__" in node) {
+          propNames.unshift("__ngContext__");
         }
-        if (!lView) continue;
-        const limit = Math.min(lView.length, 90);
-        for (let i = 0; i < limit; i++) {
-          const slot = lView[i];
-          if (
-            !slot ||
-            typeof slot !== "object" ||
-            Array.isArray(slot) ||
-            (typeof Node !== "undefined" && slot instanceof Node)
-          ) {
-            continue;
+        for (const prop of propNames) {
+          let lView = null;
+          try {
+            lView = extractLViewFromNgContext(node[prop], lViewMap);
+          } catch {
+            lView = null;
           }
-          if (slot.bardModeService && typeof slot.bardModeService === "object") {
-            if (typeof slot.startNewConversation === "function") {
-              return slot;
+          if (!lView) continue;
+          const found = extractModeSwitcherFromLView(lView);
+          if (found) {
+            if (typeof found.startNewConversation === "function") {
+              return {
+                comp: found,
+                hostEl,
+                angularZone: findAngularZone(hostEl),
+              };
             }
-            if (!fallbackCandidate) {
-              fallbackCandidate = slot;
-            }
+            if (!fallbackCandidate) fallbackCandidate = found;
           }
         }
       }
-      if (fallbackCandidate) return fallbackCandidate;
+      if (fallbackCandidate) {
+        return {
+          comp: fallbackCandidate,
+          hostEl,
+          angularZone: findAngularZone(hostEl),
+        };
+      }
     }
     return null;
+  }
+
+  function findBardModeSwitcherComponent() {
+    const entry = findBardModeSwitcherEntry();
+    return entry ? entry.comp : null;
   }
 
   function isAngularSignalGetter(obj, key) {
@@ -1641,6 +1846,10 @@
     }
   }
 
+  function hasOpenMenuOverlay() {
+    return getOpenMenuPanelElements(null).length > 0 || hasOpenOverlayMenuItems();
+  }
+
   async function openCleanModelMenu(trigger) {
     if (!trigger) return;
     if (findPeriodicTableOverlay()) {
@@ -1648,24 +1857,20 @@
       await sleep(60);
     }
 
-    trigger.click();
-    await waitForCondition(
-      () => document.querySelector(MENU_OVERLAY_PANEL_SELECTOR) || document.querySelector(MENU_OVERLAY_ITEM_SELECTOR),
-      600,
-      50
-    );
-    await sleep(120);
+    if (!hasOpenMenuOverlay()) {
+      trigger.click();
+      await waitForCondition(() => hasOpenMenuOverlay(), 500, 40);
+      await sleep(80);
+    }
 
     if (findPeriodicTableOverlay()) {
       await dismissPeriodicTableOverlay();
       await sleep(80);
-      trigger.click();
-      await waitForCondition(
-        () => document.querySelector(MENU_OVERLAY_PANEL_SELECTOR) || document.querySelector(MENU_OVERLAY_ITEM_SELECTOR),
-        600,
-        50
-      );
-      await sleep(120);
+      if (!hasOpenMenuOverlay()) {
+        trigger.click();
+        await waitForCondition(() => hasOpenMenuOverlay(), 500, 40);
+        await sleep(80);
+      }
     }
   }
 
@@ -2060,25 +2265,32 @@
     );
   }
 
-  function invokeBardModeServiceFallback(comp, rawModeId) {
-    if (!comp || !comp.bardModeService || !rawModeId) return false;
-    const bms = comp.bardModeService;
-    let proto = Object.getPrototypeOf(bms);
-    while (proto && proto !== Object.prototype) {
-      for (const k of Object.getOwnPropertyNames(proto)) {
-        if (k === "constructor") continue;
-        const desc = Object.getOwnPropertyDescriptor(proto, k);
-        if (!desc || typeof desc.value !== "function") continue;
-        if (k === "Pna") {
-          try {
-            desc.value.call(bms, rawModeId);
-            return true;
-          } catch {
-            return false;
-          }
+  function invokeClosureModeSwitchHelper(bms, rawModeId) {
+    if (!bms || !rawModeId) return false;
+    const ns = window.default_BardChatUi;
+    if (!ns || typeof ns !== "object") return false;
+    for (const k of Object.keys(ns)) {
+      let fn;
+      try {
+        fn = ns[k];
+      } catch {
+        continue;
+      }
+      if (typeof fn !== "function" || fn.length !== 2) continue;
+      let src = "";
+      try {
+        src = Function.prototype.toString.call(fn);
+      } catch {
+        continue;
+      }
+      if (src.includes(".includes(") && src.includes(".Pna(") && src.includes("Mode ")) {
+        try {
+          fn(bms, rawModeId);
+          return true;
+        } catch {
+          return false;
         }
       }
-      proto = Object.getPrototypeOf(proto);
     }
     return false;
   }
@@ -2087,9 +2299,9 @@
     if (isNotebookHost) return Promise.resolve();
     return runWithOverlayLock(async () => {
       // Priority 1: Zero-click Direct Angular <bard-mode-switcher> Engine
-      const comp = findBardModeSwitcherComponent();
-      if (comp) {
-        const angState = readAngularModeState(comp);
+      const entry = findBardModeSwitcherEntry();
+      if (entry && entry.comp) {
+        const angState = readAngularModeState(entry.comp);
         if (angState && angState.models.length > 0) {
           hasEmittedModelsOnce = true;
           const payload = stripInternalModelFields(angState);
@@ -2143,8 +2355,9 @@
       if (!norm || norm === "gemini") return;
 
       // Priority 1: Zero-click Direct Angular <bard-mode-switcher> Engine
-      const comp = findBardModeSwitcherComponent();
-      if (comp) {
+      const entry = findBardModeSwitcherEntry();
+      if (entry && entry.comp) {
+        const { comp } = entry;
         const preState = readAngularModeState(comp);
         if (preState && preState.models.length > 0) {
           const match = matchAngularModelEntry(preState.models, modelTarget);
@@ -2169,14 +2382,16 @@
               let invoked = false;
               if (preState.selectModeMeta && typeof preState.selectModeMeta.fn === "function") {
                 try {
-                  preState.selectModeMeta.fn.call(comp, modeArg);
+                  runInAngularZone(entry, () => {
+                    preState.selectModeMeta.fn.call(comp, modeArg);
+                  });
                   invoked = true;
                 } catch (err) {
                   console.warn("[GeminiBridge] Angular selectMode fn error:", err);
                 }
               }
 
-              await sleep(35);
+              await sleep(16);
               let checkState = readAngularModeState(comp);
               const didSwitchViaProto = Boolean(
                 invoked &&
@@ -2186,14 +2401,15 @@
               );
 
               if (!didSwitchViaProto && match._rawModeId) {
-                if (invokeBardModeServiceFallback(comp, match._rawModeId)) {
-                  await sleep(35);
-                  checkState = readAngularModeState(comp);
+                const helperOk = runInAngularZone(entry, () =>
+                  invokeClosureModeSwitchHelper(comp.bardModeService, match._rawModeId)
+                );
+                if (helperOk) {
+                  await sleep(16);
                 }
               }
 
               triggerAngularChangeDetection(comp);
-              await sleep(25);
             }
 
             const finalState = readAngularModeState(comp) || preState;
@@ -2244,16 +2460,11 @@
         const didClick = Boolean(match && !match.locked && match._el);
         if (didClick) {
           dispatchMenuClick(match._el);
-          await waitForCondition(
-            () =>
-              !document.querySelector(MENU_OVERLAY_PANEL_SELECTOR) && !hasOpenOverlayMenuItems(),
-            500,
-            50
-          );
-          if (hasVisibleOverlayPane()) {
+          await waitForCondition(() => !hasOpenMenuOverlay(), 450, 40);
+          if (hasVisibleOverlayPane() || hasOpenMenuOverlay()) {
             await closeOpenOverlays();
           }
-          await sleep(80);
+          await sleep(60);
         } else {
           await closeOpenOverlays();
         }
@@ -2292,7 +2503,7 @@
               nextThinking.length === 0 ? "" : activeT ? activeT.id : "",
           });
         }
-        setTimeout(() => reportStatusInternal(true), 180);
+        setTimeout(() => reportStatusInternal(true), 120);
       } catch (e) {
         console.warn("[GeminiBridge] switchModel error:", e);
         await closeOpenOverlays();
@@ -2307,8 +2518,9 @@
       if (!norm) return;
 
       // Priority 1: Zero-click Direct Angular <bard-mode-switcher> Engine
-      const comp = findBardModeSwitcherComponent();
-      if (comp) {
+      const entry = findBardModeSwitcherEntry();
+      if (entry && entry.comp) {
+        const { comp } = entry;
         const preState = readAngularModeState(comp);
         const selectThinkingFn = findAngularSelectThinkingMethod(comp);
         if (preState && preState.thinkingLevels.length > 0 && selectThinkingFn) {
@@ -2317,13 +2529,15 @@
           );
           if (match && match._rawThinking) {
             try {
-              selectThinkingFn.call(
-                comp,
-                match._rawThinking.thinkingLevel,
-                match._rawThinking.routingVariantId
-              );
+              runInAngularZone(entry, () => {
+                selectThinkingFn.call(
+                  comp,
+                  match._rawThinking.thinkingLevel,
+                  match._rawThinking.routingVariantId
+                );
+              });
               triggerAngularChangeDetection(comp);
-              await sleep(30);
+              await sleep(16);
             } catch (err) {
               console.warn("[GeminiBridge] Angular selectThinking fn error:", err);
             }
@@ -2356,13 +2570,8 @@
         const didClick = Boolean(match && match._el);
         if (didClick) {
           dispatchMenuClick(match._el);
-          await waitForCondition(
-            () =>
-              !document.querySelector(MENU_OVERLAY_PANEL_SELECTOR) && !hasOpenOverlayMenuItems(),
-            500,
-            50
-          );
-          if (hasVisibleOverlayPane()) {
+          await waitForCondition(() => !hasOpenMenuOverlay(), 450, 40);
+          if (hasVisibleOverlayPane() || hasOpenMenuOverlay()) {
             await closeOpenOverlays();
           }
         } else {

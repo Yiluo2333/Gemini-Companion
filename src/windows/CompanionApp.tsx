@@ -1117,8 +1117,10 @@ export const CompanionApp: React.FC = () => {
 
     unlisteners.push(
       listen<GeminiAuthState>("gemini-auth-state", ({ payload }) => {
+        const prevState = useCompanionStore.getState();
+        const justCompletedLogin = !prevState.authState.loggedIn && payload.loggedIn;
         setAuthState(payload);
-        if (payload.loggedIn && useCompanionStore.getState().loginWindowVisible) {
+        if (justCompletedLogin && prevState.loginWindowVisible) {
           invoke("gemini_set_login_window_visible", { visible: false }).catch(() => {});
         }
       })

@@ -10,11 +10,11 @@
 
 | 安装包类型 | 文件名与直链下载 | 体积 | 适用场景说明 |
 | :--- | :--- | :--- | :--- |
-| **NSIS 安装包（推荐）** | [**`Gemini_Companion_0.2.1_x64-setup.exe`**](https://github.com/Yiluo2333/Gemini-Companion/releases/download/v0.2.1/Gemini_Companion_0.2.1_x64-setup.exe) | ~2.89 MB | 标准桌面安装向导，支持自定义安装路径、自动创建桌面与开始菜单快捷方式及一键卸载 |
-| **MSI 安装包** | [**`Gemini_Companion_0.2.1_x64_en-US.msi`**](https://github.com/Yiluo2333/Gemini-Companion/releases/download/v0.2.1/Gemini_Companion_0.2.1_x64_en-US.msi) | ~4.03 MB | Windows Installer 标准安装包，适合系统级部署与软件管理 |
-| **单文件便携版** | [**`gemini-companion.exe`**](https://github.com/Yiluo2333/Gemini-Companion/releases/download/v0.2.1/gemini-companion.exe) | ~7.94 MB | 免安装绿色单文件可执行程序，放入任意目录双击即可直接启动（需系统内置 WebView2 Runtime，Windows 11 默认自带） |
+| **NSIS 安装包（推荐）** | [**`Gemini_Companion_0.2.2_x64-setup.exe`**](https://github.com/Yiluo2333/Gemini-Companion/releases/download/v0.2.2/Gemini_Companion_0.2.2_x64-setup.exe) | ~2.89 MB | 标准桌面安装向导，支持自定义安装路径、自动创建桌面与开始菜单快捷方式及一键卸载 |
+| **MSI 安装包** | [**`Gemini_Companion_0.2.2_x64_en-US.msi`**](https://github.com/Yiluo2333/Gemini-Companion/releases/download/v0.2.2/Gemini_Companion_0.2.2_x64_en-US.msi) | ~4.03 MB | Windows Installer 标准安装包，适合系统级部署与软件管理 |
+| **单文件便携版** | [**`gemini-companion.exe`**](https://github.com/Yiluo2333/Gemini-Companion/releases/download/v0.2.2/gemini-companion.exe) | ~7.94 MB | 免安装绿色单文件可执行程序，放入任意目录双击即可直接启动（需系统内置 WebView2 Runtime，Windows 11 默认自带） |
 
-### v0.2.1 更新亮点
+### v0.2.2 更新亮点
 
 - **Angular 内存组件零点击模型直调引擎**：模型探测、模型切换与思考档位（Thinking Level）切换全面升级为直接读写 Gemini 网页端 `<bard-mode-switcher>` 组件 Signal 与 `bardModeService` 内存状态，全程零菜单点击、零弹层闪烁，彻底避开连续点击触发元素周期表彩蛋，同时兼容新版 `<gem-popover>` 兜底结构。
 - **完整模型名纯净展示**：加宽后的底部工具栏与快捷菜单直接显示完整模型名称（如 `Auto`、`4 Hydrogen`、`4 Neon`、`4 Carbon`），去除缩写与冗余描述副标题。
