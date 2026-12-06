@@ -1,0 +1,543 @@
+/* ==========================================================================
+   Gemini Companion — Overlays Design System (Pro Capture, Selection Pill, Pin)
+   Supports Material You light/dark via [data-theme] and prefers-color-scheme
+   ========================================================================== */
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --ov-bg-surface: #1e1f20;
+    --ov-surface-container: #282a2c;
+    --ov-surface-hover: #383b3e;
+    --ov-primary: #a8c7fa;
+    --ov-on-primary: #062e6f;
+    --ov-primary-container: #0842a0;
+    --ov-on-primary-container: #d3e3fd;
+    --ov-text-primary: #e3e3e3;
+    --ov-text-secondary: #c4c7c5;
+    --ov-text-muted: #8e918f;
+    --ov-outline: rgba(255, 255, 255, 0.14);
+    --ov-shadow: 0 6px 20px rgba(0, 0, 0, 0.5), 0 1px 4px rgba(0, 0, 0, 0.35);
+  }
+}
+
+:root,
+[data-theme="light"] {
+  --ov-bg-surface: rgba(255, 255, 255, 0.96);
+  --ov-surface-container: #f0f4f9;
+  --ov-surface-hover: #e1e8f2;
+  --ov-primary: #0b57d0;
+  --ov-on-primary: #ffffff;
+  --ov-primary-container: #d3e3fd;
+  --ov-on-primary-container: #041e49;
+  --ov-text-primary: #1f1f1f;
+  --ov-text-secondary: #444746;
+  --ov-text-muted: #747775;
+  --ov-outline: rgba(15, 23, 42, 0.11);
+  --ov-shadow: 0 4px 16px rgba(15, 23, 42, 0.16), 0 1px 3px rgba(15, 23, 42, 0.08);
+}
+
+[data-theme="dark"] {
+  --ov-bg-surface: rgba(30, 31, 32, 0.96);
+  --ov-surface-container: #282a2c;
+  --ov-surface-hover: #383b3e;
+  --ov-primary: #a8c7fa;
+  --ov-on-primary: #062e6f;
+  --ov-primary-container: #0842a0;
+  --ov-on-primary-container: #d3e3fd;
+  --ov-text-primary: #e3e3e3;
+  --ov-text-secondary: #c4c7c5;
+  --ov-text-muted: #8e918f;
+  --ov-outline: rgba(255, 255, 255, 0.14);
+  --ov-shadow: 0 6px 20px rgba(0, 0, 0, 0.52), 0 1px 4px rgba(0, 0, 0, 0.35);
+}
+
+/* ---- 1. Pro Capture Suite Extensions ---- */
+
+.capture-toolbar-stack {
+  position: fixed;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  cursor: default;
+  user-select: none;
+}
+
+.capture-toolbar-stack.sub-above {
+  flex-direction: column-reverse;
+}
+
+.capture-toolbar-pro {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 8px;
+  border-radius: 999px;
+  background: rgba(26, 28, 30, 0.94);
+  backdrop-filter: blur(12px);
+  color: #e3e3e3;
+  box-shadow: 0 8px 26px rgba(0, 0, 0, 0.48), 0 1px 3px rgba(0, 0, 0, 0.32);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  white-space: nowrap;
+}
+
+.capture-style-subbar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: rgba(26, 28, 30, 0.92);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.4);
+}
+
+.cap-stroke-btn {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 0.14s ease;
+}
+
+.cap-stroke-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+}
+
+.cap-stroke-btn.active {
+  background: rgba(75, 144, 255, 0.26);
+}
+
+.cap-stroke-dot {
+  border-radius: 999px;
+  background: #e3e3e3;
+  transition: transform 0.12s ease, background 0.12s ease;
+}
+
+.cap-stroke-btn.active .cap-stroke-dot {
+  background: #8ab4f8;
+}
+
+.cap-step-icon {
+  font-size: 13.5px;
+  font-weight: 700;
+  line-height: 1;
+  font-family: "Segoe UI Symbol", "Segoe UI", sans-serif;
+}
+
+.cap-pill-btn {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: #e3e3e3;
+  font-size: 11.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.cap-pill-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.13);
+  color: #ffffff;
+}
+
+.cap-pill-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.cap-spin {
+  animation: ov-spin 0.9s linear infinite;
+}
+
+@keyframes ov-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Inline Floating OCR Result Card (P2-3) */
+.capture-ocr-card {
+  position: fixed;
+  z-index: 45;
+  width: 380px;
+  max-width: calc(100vw - 24px);
+  background: rgba(26, 28, 31, 0.96);
+  backdrop-filter: blur(16px);
+  color: #e3e3e3;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 16px;
+  box-shadow: 0 14px 38px rgba(0, 0, 0, 0.56), 0 2px 8px rgba(0, 0, 0, 0.35);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  cursor: default;
+  animation: ov-pop-in 0.16s cubic-bezier(0.2, 0, 0, 1);
+}
+
+.capture-ocr-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  font-size: 12px;
+  font-weight: 600;
+  color: #d3e3fd;
+}
+
+.capture-ocr-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.capture-ocr-meta {
+  font-size: 10.5px;
+  font-weight: 400;
+  color: #9aa0a6;
+}
+
+.capture-ocr-close {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: #9aa0a6;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.capture-ocr-close:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: #ffffff;
+}
+
+.capture-ocr-textarea {
+  width: 100%;
+  min-height: 120px;
+  max-height: 240px;
+  padding: 10px 12px;
+  border: none;
+  outline: none;
+  resize: vertical;
+  background: rgba(16, 17, 19, 0.65);
+  color: #f1f5f9;
+  font-size: 12.5px;
+  line-height: 1.55;
+  font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  user-select: text;
+}
+
+.capture-ocr-textarea::placeholder {
+  color: #747775;
+}
+
+.capture-ocr-error {
+  padding: 12px;
+  font-size: 12px;
+  color: #f2b8b5;
+  background: rgba(96, 20, 16, 0.45);
+}
+
+.capture-ocr-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  padding: 8px 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.capture-ocr-btn {
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.08);
+  color: #e3e3e3;
+  font-size: 11.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  transition: background 0.14s ease, transform 0.12s ease;
+}
+
+.capture-ocr-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.capture-ocr-btn.primary {
+  border-color: transparent;
+  background: linear-gradient(135deg, #4b90ff, #9b72cb);
+  color: #ffffff;
+}
+
+.capture-ocr-btn.primary:hover:not(:disabled) {
+  filter: brightness(1.07);
+}
+
+.capture-ocr-btn:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.capture-toast {
+  position: fixed;
+  top: 52px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 50;
+  padding: 5px 13px;
+  border-radius: 999px;
+  background: rgba(20, 22, 26, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #e3e3e3;
+  font-size: 12px;
+  font-weight: 500;
+  pointer-events: none;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.4);
+}
+
+@keyframes ov-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* ---- 2. Selection Popover Compact Pill Bar (P1-1, 392x48 window) ---- */
+
+.selection-popover-stage {
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  overflow: hidden;
+  padding: 2px 3px;
+  user-select: none;
+}
+
+.selection-popover-pill {
+  box-sizing: border-box;
+  height: 38px;
+  max-width: 100%;
+  display: inline-flex;
+  align-items: center;
+  gap: 1.5px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--ov-bg-surface);
+  border: 1px solid var(--ov-outline);
+  box-shadow: var(--ov-shadow);
+  backdrop-filter: blur(14px);
+  overflow: hidden;
+}
+
+.sel-action-btn {
+  height: 28px;
+  padding: 0 5.5px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: var(--ov-text-primary);
+  font-size: 11.5px;
+  line-height: 1;
+  font-weight: 500;
+  font-family: inherit;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 0.13s ease, color 0.13s ease, transform 0.1s ease;
+}
+
+.sel-action-btn:hover {
+  background: var(--ov-surface-hover);
+}
+
+.sel-action-btn:active {
+  transform: scale(0.96);
+}
+
+.sel-action-btn.ask {
+  color: var(--ov-primary);
+  font-weight: 600;
+}
+
+.sel-action-btn.ask:hover {
+  background: var(--ov-primary-container);
+  color: var(--ov-on-primary-container);
+}
+
+.sel-action-emoji {
+  font-size: 11.5px;
+  line-height: 1;
+}
+
+.sel-divider {
+  width: 1px;
+  height: 15px;
+  background: var(--ov-outline);
+  margin: 0 1.5px;
+  flex-shrink: 0;
+}
+
+/* ---- 3. Pin-to-Screen Floating Image Window (P2-2) ---- */
+
+.pin-root {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  border-radius: 8px;
+  background: #141517;
+  border: 1.5px solid rgba(75, 144, 255, 0.55);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12);
+  cursor: grab;
+  user-select: none;
+}
+
+.pin-root:active {
+  cursor: grabbing;
+}
+
+.pin-image {
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  display: block;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+.pin-empty {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11.5px;
+  color: #9aa0a6;
+}
+
+.pin-hud {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 20;
+  max-width: calc(100% - 12px);
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 3px;
+  padding: 3px 5px;
+  border-radius: 999px;
+  background: rgba(22, 24, 27, 0.88);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-2px);
+  transition: opacity 0.15s ease, transform 0.15s ease;
+  cursor: default;
+}
+
+.pin-root:hover .pin-hud {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(0);
+}
+
+.pin-hud-btn {
+  height: 22px;
+  padding: 0 6.5px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: #e3e3e3;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-family: inherit;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.pin-hud-btn:hover {
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+}
+
+.pin-hud-btn.ai {
+  background: rgba(75, 144, 255, 0.24);
+  color: #a8c7fa;
+}
+
+.pin-hud-btn.ai:hover {
+  background: rgba(75, 144, 255, 0.4);
+  color: #ffffff;
+}
+
+.pin-hud-btn.close {
+  width: 22px;
+  padding: 0;
+  justify-content: center;
+  color: #cbd5e1;
+}
+
+.pin-hud-btn.close:hover {
+  background: rgba(239, 68, 68, 0.78);
+  color: #ffffff;
+}
+
+.pin-zoom-badge {
+  position: absolute;
+  left: 6px;
+  bottom: 6px;
+  z-index: 15;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(20, 22, 26, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #e3e3e3;
+  font-size: 10.5px;
+  font-weight: 600;
+  pointer-events: none;
+}

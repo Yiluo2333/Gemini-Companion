@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+
+# Frontend build output
+dist/
+dist-ssr/
+
+# Local & environment config
+*.local
+.env
+.env.*
+
+# Tauri / Rust build artifacts & generated schemas
+src-tauri/target/
+src-tauri/gen/schemas/
+src-tauri/WixTools/
+
+# OS & debug artifacts
+.DS_Store
+Thumbs.db
+*.log
+*.pdb

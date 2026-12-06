@@ -1,0 +1,22 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "gemini-remote",
+  "description": "Allow Gemini and Notebook web session windows to emit bridge events to Companion UI",
+  "windows": ["gemini-web"],
+  "remote": {
+    "urls": [
+      "https://gemini.google.com/*",
+      "https://*.gemini.google.com/*",
+      "https://notebook.google.com/*",
+      "https://*.notebook.google.com/*",
+      "https://notebooklm.google.com/*",
+      "https://*.notebooklm.google.com/*"
+    ]
+  },
+  "permissions": [
+    "core:default",
+    "core:event:default",
+    "core:event:allow-emit",
+    "core:event:allow-listen"
+  ]
+}

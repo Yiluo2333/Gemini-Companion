@@ -1,0 +1,760 @@
+use arboard::{Clipboard, ImageData};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{ColorType, DynamicImage, ImageEncoder};
+use serde::Serialize;
+use std::borrow::Cow;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardImageStatus {
+    pub has_image: bool,
+    pub hash: String,
+    pub width: usize,
+    pub height: usize,
+}
+
+static CLIPBOARD_SEQ_CACHE: OnceLock<Mutex<(u32, ClipboardImageStatus)>> = OnceLock::new();
+
+fn hash_image_sample(width: usize, height: usize, bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in width.to_le_bytes().iter().chain(height.to_le_bytes().iter()) {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    let step = (bytes.len() / 512).max(1);
+    for b in bytes.iter().step_by(step) {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", hash)
+}
+
+#[cfg(windows)]
+pub fn get_clipboard_sequence_number() -> u32 {
+    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+#[cfg(not(windows))]
+pub fn get_clipboard_sequence_number() -> u32 {
+    0
+}
+
+pub fn inspect_clipboard_image() -> ClipboardImageStatus {
+    let seq = get_clipboard_sequence_number();
+    let cache_mutex = CLIPBOARD_SEQ_CACHE.get_or_init(|| {
+        Mutex::new((
+            0,
+            ClipboardImageStatus {
+                has_image: false,
+                hash: String::new(),
+                width: 0,
+                height: 0,
+            },
+        ))
+    });
+
+    if seq != 0 {
+        if let Ok(guard) = cache_mutex.lock() {
+            if guard.0 == seq {
+                return guard.1.clone();
+            }
+        }
+    }
+
+    let mut status = ClipboardImageStatus {
+        has_image: false,
+        hash: String::new(),
+        width: 0,
+        height: 0,
+    };
+
+    if let Ok(mut cb) = Clipboard::new() {
+        if let Ok(img) = cb.get_image() {
+            if img.width > 0 && img.height > 0 {
+                let hash = hash_image_sample(img.width, img.height, img.bytes.as_ref());
+                status = ClipboardImageStatus {
+                    has_image: true,
+                    hash,
+                    width: img.width,
+                    height: img.height,
+                };
+            }
+        }
+    }
+
+    if seq != 0 {
+        if let Ok(mut guard) = cache_mutex.lock() {
+            *guard = (seq, status.clone());
+        }
+    }
+
+    status
+}
+
+pub fn read_clipboard_image_data_url() -> Result<String, String> {
+    let mut cb = Clipboard::new().map_err(|e| format!("Clipboard open error: {e}"))?;
+    let img = cb
+        .get_image()
+        .map_err(|e| format!("No image in clipboard: {e}"))?;
+
+    let mut png_bytes = Vec::with_capacity(img.width * img.height);
+    let encoder =
+        PngEncoder::new_with_quality(&mut png_bytes, CompressionType::Fast, FilterType::NoFilter);
+    encoder
+        .write_image(
+            img.bytes.as_ref(),
+            img.width as u32,
+            img.height as u32,
+            ColorType::Rgba8.into(),
+        )
+        .map_err(|e| format!("Clipboard PNG encode error: {e}"))?;
+
+    let b64 = BASE64.encode(&png_bytes);
+    Ok(format!("data:image/png;base64,{b64}"))
+}
+
+pub fn decode_image_data_url(image_data_url: &str) -> Result<DynamicImage, String> {
+    let trimmed = image_data_url.trim();
+    if trimmed.is_empty() {
+        return Err("Empty image data URL".into());
+    }
+    let b64_payload = match trimmed.find(',') {
+        Some(idx) if trimmed[..idx].contains("base64") => &trimmed[idx + 1..],
+        _ => trimmed,
+    };
+    let clean_b64: String = b64_payload
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    let raw_bytes = BASE64
+        .decode(clean_b64.as_bytes())
+        .map_err(|e| format!("Base64 decode error: {e}"))?;
+    image::load_from_memory(&raw_bytes).map_err(|e| format!("Image decode error: {e}"))
+}
+
+pub fn encode_image_data_url_to_png_bytes(image_data_url: &str) -> Result<Vec<u8>, String> {
+    let trimmed = image_data_url.trim();
+    if let Some(rest) = trimmed.strip_prefix("data:image/png;base64,") {
+        let clean: String = rest.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        if let Ok(bytes) = BASE64.decode(clean.as_bytes()) {
+            if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+                return Ok(bytes);
+            }
+        }
+    }
+
+    let dyn_img = decode_image_data_url(trimmed)?;
+    let rgba = dyn_img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut png_bytes = Vec::with_capacity((w as usize) * (h as usize));
+    let encoder =
+        PngEncoder::new_with_quality(&mut png_bytes, CompressionType::Fast, FilterType::NoFilter);
+    encoder
+        .write_image(rgba.as_raw(), w, h, ColorType::Rgba8.into())
+        .map_err(|e| format!("PNG encode error: {e}"))?;
+    Ok(png_bytes)
+}
+
+pub fn copy_image_data_url_to_clipboard_internal(image_data_url: &str) -> Result<(), String> {
+    let dyn_img = decode_image_data_url(image_data_url)?;
+    let rgba = dyn_img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut cb = Clipboard::new().map_err(|e| format!("Clipboard open error: {e}"))?;
+    cb.set_image(ImageData {
+        width: w as usize,
+        height: h as usize,
+        bytes: Cow::Borrowed(rgba.as_raw()),
+    })
+    .map_err(|e| format!("Clipboard set_image error: {e}"))?;
+    Ok(())
+}
+
+fn sanitize_windows_filename(
+    raw: &str,
+    fallback_stem: &str,
+    fallback_ext: &str,
+) -> (String, String) {
+    let trimmed = raw.trim().trim_end_matches(['.', ' ']);
+    let (raw_stem, raw_ext) = match trimmed.rfind('.') {
+        Some(idx) if idx > 0 && idx + 1 < trimmed.len() => (&trimmed[..idx], &trimmed[idx + 1..]),
+        _ => (trimmed, fallback_ext),
+    };
+
+    let clean_ext: String = raw_ext
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(12)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let final_ext = if clean_ext.is_empty() {
+        fallback_ext.to_string()
+    } else {
+        clean_ext
+    };
+
+    let mut clean_stem: String = raw_stem
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect::<String>()
+        .trim()
+        .trim_end_matches(['.', ' '])
+        .chars()
+        .take(140)
+        .collect();
+
+    if clean_stem.is_empty() {
+        clean_stem = fallback_stem.to_string();
+    }
+
+    (format!("{clean_stem}.{final_ext}"), final_ext)
+}
+
+#[cfg(windows)]
+struct StaComGuard {
+    should_uninit: bool,
+}
+
+#[cfg(windows)]
+impl StaComGuard {
+    fn new() -> Self {
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Self {
+            should_uninit: hr.is_ok(),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for StaComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn resolve_valid_owner_hwnd(owner_hwnd: Option<isize>) -> windows::Win32::Foundation::HWND {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+    if let Some(raw) = owner_hwnd {
+        if raw != 0 {
+            let candidate = HWND(raw as *mut _);
+            if unsafe { IsWindow(Some(candidate)).as_bool() } {
+                return candidate;
+            }
+        }
+    }
+    HWND::default()
+}
+
+#[cfg(windows)]
+pub fn save_image_data_url_dialog(
+    owner_hwnd: Option<isize>,
+    image_data_url: &str,
+) -> Result<Option<String>, String> {
+    use windows::core::PWSTR;
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+
+    let png_bytes = encode_image_data_url_to_png_bytes(image_data_url)?;
+    let _com = StaComGuard::new();
+
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let default_name = format!("Gemini_Capture_{ts}.png");
+
+    let mut file_buf = vec![0u16; 2048];
+    for (i, u) in default_name.encode_utf16().enumerate() {
+        if i + 1 < file_buf.len() {
+            file_buf[i] = u;
+        }
+    }
+
+    let filter: Vec<u16> = "PNG 图片 (*.png)\0*.png\0所有文件 (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let def_ext: Vec<u16> = "png\0".encode_utf16().collect();
+    let title: Vec<u16> = "保存截图\0".encode_utf16().collect();
+
+    let initial_dir_wide: Option<Vec<u16>> = std::env::var_os("USERPROFILE").map(|p| {
+        let base = std::path::PathBuf::from(p);
+        let dir = if base.join("Pictures").is_dir() {
+            base.join("Pictures")
+        } else if base.join("Desktop").is_dir() {
+            base.join("Desktop")
+        } else {
+            base
+        };
+        let mut v: Vec<u16> = dir.to_string_lossy().encode_utf16().collect();
+        v.push(0);
+        v
+    });
+
+    let accepted = unsafe {
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: resolve_valid_owner_hwnd(owner_hwnd),
+            lpstrFilter: windows::core::PCWSTR(filter.as_ptr()),
+            lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+            nMaxFile: file_buf.len() as u32,
+            lpstrTitle: windows::core::PCWSTR(title.as_ptr()),
+            lpstrDefExt: windows::core::PCWSTR(def_ext.as_ptr()),
+            Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+            ..Default::default()
+        };
+        if let Some(ref dir_w) = initial_dir_wide {
+            ofn.lpstrInitialDir = windows::core::PCWSTR(dir_w.as_ptr());
+        }
+        GetSaveFileNameW(&mut ofn).as_bool()
+    };
+
+    if !accepted {
+        return Ok(None);
+    }
+
+    let nul_pos = file_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(file_buf.len());
+    let chosen_path = String::from_utf16_lossy(&file_buf[..nul_pos]);
+    if chosen_path.trim().is_empty() {
+        return Ok(None);
+    }
+
+    std::fs::write(&chosen_path, &png_bytes)
+        .map_err(|e| format!("Failed to save image to '{chosen_path}': {e}"))?;
+    Ok(Some(chosen_path))
+}
+
+#[cfg(not(windows))]
+pub fn save_image_data_url_dialog(
+    _owner_hwnd: Option<isize>,
+    _image_data_url: &str,
+) -> Result<Option<String>, String> {
+    Err("Save dialog is only implemented on Windows".into())
+}
+
+#[cfg(windows)]
+pub fn save_text_file_dialog(
+    owner_hwnd: Option<isize>,
+    default_filename: &str,
+    content: &str,
+) -> Result<Option<String>, String> {
+    use windows::core::PWSTR;
+    use windows::Win32::UI::Controls::Dialogs::{
+        GetSaveFileNameW, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+
+    let _com = StaComGuard::new();
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let fallback_stem = format!("Gemini_Export_{ts}");
+    let (safe_filename, ext) = sanitize_windows_filename(default_filename, &fallback_stem, "md");
+
+    let mut file_buf = vec![0u16; 2048];
+    for (i, u) in safe_filename.encode_utf16().enumerate() {
+        if i + 1 < file_buf.len() {
+            file_buf[i] = u;
+        }
+    }
+
+    let filter_str = match ext.as_str() {
+        "md" | "markdown" => {
+            "Markdown 文档 (*.md)\0*.md\0文本文件 (*.txt)\0*.txt\0所有文件 (*.*)\0*.*\0\0"
+                .to_string()
+        }
+        "txt" => "文本文件 (*.txt)\0*.txt\0所有文件 (*.*)\0*.*\0\0".to_string(),
+        other => {
+            let upper = other.to_ascii_uppercase();
+            format!(
+                "{upper} 文件 (*.{other})\0*.{other}\0文本文件 (*.txt)\0*.txt\0所有文件 (*.*)\0*.*\0\0"
+            )
+        }
+    };
+    let filter: Vec<u16> = filter_str.encode_utf16().collect();
+    let def_ext: Vec<u16> = format!("{ext}\0").encode_utf16().collect();
+    let title: Vec<u16> = "导出文件\0".encode_utf16().collect();
+
+    let initial_dir_wide: Option<Vec<u16>> = std::env::var_os("USERPROFILE").map(|p| {
+        let base = std::path::PathBuf::from(p);
+        let dir = if base.join("Desktop").is_dir() {
+            base.join("Desktop")
+        } else if base.join("Documents").is_dir() {
+            base.join("Documents")
+        } else {
+            base
+        };
+        let mut v: Vec<u16> = dir.to_string_lossy().encode_utf16().collect();
+        v.push(0);
+        v
+    });
+
+    let accepted = unsafe {
+        let mut ofn = OPENFILENAMEW {
+            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+            hwndOwner: resolve_valid_owner_hwnd(owner_hwnd),
+            lpstrFilter: windows::core::PCWSTR(filter.as_ptr()),
+            lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+            nMaxFile: file_buf.len() as u32,
+            lpstrTitle: windows::core::PCWSTR(title.as_ptr()),
+            lpstrDefExt: windows::core::PCWSTR(def_ext.as_ptr()),
+            Flags: OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+            ..Default::default()
+        };
+        if let Some(ref dir_w) = initial_dir_wide {
+            ofn.lpstrInitialDir = windows::core::PCWSTR(dir_w.as_ptr());
+        }
+        GetSaveFileNameW(&mut ofn).as_bool()
+    };
+
+    if !accepted {
+        return Ok(None);
+    }
+
+    let nul_pos = file_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(file_buf.len());
+    let chosen_path = String::from_utf16_lossy(&file_buf[..nul_pos]);
+    if chosen_path.trim().is_empty() {
+        return Ok(None);
+    }
+
+    std::fs::write(&chosen_path, content.as_bytes())
+        .map_err(|e| format!("Failed to write file '{chosen_path}': {e}"))?;
+    Ok(Some(chosen_path))
+}
+
+#[cfg(not(windows))]
+pub fn save_text_file_dialog(
+    _owner_hwnd: Option<isize>,
+    _default_filename: &str,
+    _content: &str,
+) -> Result<Option<String>, String> {
+    Err("Save dialog is only implemented on Windows".into())
+}
+
+pub fn read_clipboard_text() -> Option<String> {
+    for attempt in 0..8 {
+        if let Ok(mut cb) = Clipboard::new() {
+            match cb.get_text() {
+                Ok(txt) => {
+                    return if txt.trim().is_empty() {
+                        None
+                    } else {
+                        Some(txt)
+                    };
+                }
+                Err(arboard::Error::ContentNotAvailable) if attempt >= 2 => {
+                    return None;
+                }
+                Err(_) => {}
+            }
+        }
+        if attempt + 1 < 8 {
+            std::thread::sleep(Duration::from_millis(12));
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+mod win_clip_guard {
+    use std::ptr::copy_nonoverlapping;
+    use windows::core::w;
+    use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard,
+        RegisterClipboardFormatW, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+    };
+
+    const MAX_FORMAT_BYTES: usize = 64 * 1024 * 1024;
+
+    fn is_hglobal_safe_format(fmt: u32) -> bool {
+        // Standard HGLOBAL-backed formats:
+        // 1=CF_TEXT, 7=CF_OEMTEXT, 8=CF_DIB, 13=CF_UNICODETEXT, 15=CF_HDROP (copied files!),
+        // 16=CF_LOCALE, 17=CF_DIBV5, plus registered formats >= 0xC000 ("PNG", "HTML Format", "Rich Text Format", etc.)
+        // Excludes GDI handle formats like CF_BITMAP(2), CF_METAFILEPICT(3), CF_PALETTE(9), CF_ENHMETAFILE(14),
+        // which Windows synthesizes automatically from CF_DIB / CF_DIBV5.
+        matches!(fmt, 1 | 7 | 8 | 13 | 15 | 16 | 17) || (0xC000..=0xFFFF).contains(&fmt)
+    }
+
+    fn open_clipboard_with_retry() -> bool {
+        for _ in 0..8 {
+            if unsafe { OpenClipboard(Some(HWND::default())).is_ok() } {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        false
+    }
+
+    pub fn snapshot_clipboard_formats() -> Option<Vec<(u32, Vec<u8>)>> {
+        if !open_clipboard_with_retry() {
+            return None;
+        }
+
+        let mut items: Vec<(u32, Vec<u8>)> = Vec::new();
+        unsafe {
+            let ignore_f1 = RegisterClipboardFormatW(w!(
+                "ExcludeClipboardContentFromMonitorProcessing"
+            ));
+            let ignore_f2 = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
+            let ignore_f3 = RegisterClipboardFormatW(w!("CanUploadToCloudClipboard"));
+
+            let mut fmt = EnumClipboardFormats(0);
+            while fmt != 0 {
+                if fmt != ignore_f1
+                    && fmt != ignore_f2
+                    && fmt != ignore_f3
+                    && is_hglobal_safe_format(fmt)
+                {
+                    if let Ok(handle) = GetClipboardData(fmt) {
+                        let hmem = HGLOBAL(handle.0);
+                        if !hmem.0.is_null() {
+                            let size = GlobalSize(hmem);
+                            if size > 0 && size <= MAX_FORMAT_BYTES {
+                                let ptr = GlobalLock(hmem);
+                                if !ptr.is_null() {
+                                    let mut buf = vec![0u8; size];
+                                    copy_nonoverlapping(ptr as *const u8, buf.as_mut_ptr(), size);
+                                    let _ = GlobalUnlock(hmem);
+                                    items.push((fmt, buf));
+                                }
+                            }
+                        }
+                    }
+                }
+                fmt = EnumClipboardFormats(fmt);
+            }
+            let _ = CloseClipboard();
+        }
+        Some(items)
+    }
+
+    unsafe fn set_hglobal_bytes(fmt: u32, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, data.len()) {
+            let dst = GlobalLock(hmem);
+            if !dst.is_null() {
+                copy_nonoverlapping(data.as_ptr(), dst as *mut u8, data.len());
+                let _ = GlobalUnlock(hmem);
+                let _ = SetClipboardData(fmt, Some(HANDLE(hmem.0)));
+            }
+        }
+    }
+
+    pub fn restore_clipboard_formats_silently(snapshot: &[(u32, Vec<u8>)]) {
+        if !open_clipboard_with_retry() {
+            return;
+        }
+        unsafe {
+            let _ = EmptyClipboard();
+
+            // Tag clipboard operation so Windows Win+V / Cloud Clipboard & 3rd-party monitors ignore this restore
+            let f_exclude =
+                RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
+            let f_hist = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
+            let f_cloud = RegisterClipboardFormatW(w!("CanUploadToCloudClipboard"));
+            let zero_dword = 0u32.to_le_bytes();
+            if f_exclude != 0 {
+                set_hglobal_bytes(f_exclude, &zero_dword);
+            }
+            if f_hist != 0 {
+                set_hglobal_bytes(f_hist, &zero_dword);
+            }
+            if f_cloud != 0 {
+                set_hglobal_bytes(f_cloud, &zero_dword);
+            }
+
+            for (fmt, bytes) in snapshot {
+                set_hglobal_bytes(*fmt, bytes);
+            }
+
+            let _ = CloseClipboard();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn simulate_ctrl_c() {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+        VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RMENU,
+        VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    };
+
+    fn key_event(vk: u16, up: bool) -> INPUT {
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    }
+
+    unsafe {
+        let is_down = |vk: u16| (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0;
+
+        // Tap VK_LCONTROL down+up if Alt is currently held to suppress Windows SC_KEYMENU
+        // menu-bar focus steal when the user releases Alt after pressing Alt+P.
+        if is_down(VK_MENU) || is_down(VK_LMENU) || is_down(VK_RMENU) {
+            let mask_tap = [
+                key_event(VK_LCONTROL, false),
+                key_event(VK_LCONTROL, true),
+            ];
+            SendInput(
+                mask_tap.len() as u32,
+                mask_tap.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            );
+        }
+
+        // Wait up to ~660ms (44 * 15ms) for physical Alt, Shift, Win, and 0-9 / A-Z
+        // to be physically released before sending Ctrl+C.
+        for _ in 0..44 {
+            let alt_down = is_down(VK_MENU) || is_down(VK_LMENU) || is_down(VK_RMENU);
+            let shift_down = is_down(VK_SHIFT) || is_down(VK_LSHIFT) || is_down(VK_RSHIFT);
+            let win_down = is_down(VK_LWIN) || is_down(VK_RWIN);
+            let alnum_down = (b'0'..=b'9')
+                .chain(b'A'..=b'Z')
+                .any(|vk| is_down(vk as u16));
+            if !alt_down && !shift_down && !win_down && !alnum_down {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        if crate::uia::is_foreground_own_process() || crate::uia::is_foreground_terminal_window() {
+            return;
+        }
+
+        let mut release_inputs: Vec<INPUT> = Vec::new();
+        for vk in [
+            VK_MENU,
+            VK_LMENU,
+            VK_RMENU,
+            VK_SHIFT,
+            VK_LSHIFT,
+            VK_RSHIFT,
+            VK_CONTROL,
+            VK_LCONTROL,
+            VK_RCONTROL,
+            VK_LWIN,
+            VK_RWIN,
+        ] {
+            if is_down(vk) {
+                release_inputs.push(key_event(vk, true));
+            }
+        }
+        for vk in (b'0'..=b'9').chain(b'A'..=b'Z') {
+            if is_down(vk as u16) {
+                release_inputs.push(key_event(vk as u16, true));
+            }
+        }
+
+        if !release_inputs.is_empty() {
+            SendInput(
+                release_inputs.len() as u32,
+                release_inputs.as_ptr(),
+                std::mem::size_of::<INPUT>() as i32,
+            );
+            std::thread::sleep(Duration::from_millis(16));
+        } else {
+            std::thread::sleep(Duration::from_millis(8));
+        }
+
+        let copy_seq = [
+            key_event(VK_LCONTROL, false),
+            key_event(b'C' as u16, false),
+            key_event(b'C' as u16, true),
+            key_event(VK_LCONTROL, true),
+        ];
+        SendInput(
+            copy_seq.len() as u32,
+            copy_seq.as_ptr(),
+            std::mem::size_of::<INPUT>() as i32,
+        );
+    }
+}
+
+/// Reads currently selected screen text safely:
+/// 1) Zero-clipboard Windows UI Automation (`IUIAutomationTextPattern::GetSelection`) first;
+/// 2) Skips `Ctrl+C` fallback on terminal/console windows to prevent accidental `SIGINT`;
+/// 3) Uses `GetClipboardSequenceNumber` + full multi-format HGLOBAL snapshot/restore
+///    with Win+V history suppression so images, files (`CF_HDROP`), and rich text are never lost.
+pub fn grab_selected_screen_text() -> Option<String> {
+    if let Some(uia_text) = crate::uia::grab_selected_text_via_uia() {
+        return Some(uia_text);
+    }
+
+    if crate::uia::is_foreground_own_process() || crate::uia::is_foreground_terminal_window() {
+        return None;
+    }
+
+    #[cfg(windows)]
+    {
+        let snapshot = win_clip_guard::snapshot_clipboard_formats();
+        let seq_before = get_clipboard_sequence_number();
+
+        simulate_ctrl_c();
+
+        let mut changed = false;
+        for _ in 0..16 {
+            std::thread::sleep(Duration::from_millis(16));
+            let cur_seq = get_clipboard_sequence_number();
+            if cur_seq != seq_before {
+                changed = true;
+                break;
+            }
+        }
+
+        if !changed {
+            // Target app did not write to clipboard -> nothing selected, original clipboard untouched!
+            return None;
+        }
+
+        let captured = read_clipboard_text();
+
+        if let Some(ref saved_formats) = snapshot {
+            win_clip_guard::restore_clipboard_formats_silently(saved_formats);
+        }
+
+        captured
+    }
+
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
