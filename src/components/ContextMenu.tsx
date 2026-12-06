@@ -527,7 +527,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
             {webNotebooks.length === 0 ? (
               <div className="ctx-empty">正在读取侧边栏 Notebook...</div>
             ) : (
-              webNotebooks.slice(0, 7).map((nb) => (
+              webNotebooks.map((nb) => (
                 <button
                   key={nb.id}
                   type="button"
@@ -569,7 +569,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
             {webGems.length === 0 ? (
               <div className="ctx-empty">未读取到 Gems 或正在同步...</div>
             ) : (
-              webGems.slice(0, 8).map((gem) => (
+              webGems.map((gem) => (
                 <button
                   key={gem.id}
                   type="button"

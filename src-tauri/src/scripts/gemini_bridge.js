@@ -709,40 +709,45 @@
     return null;
   }
 
-  function extractModeSwitcherFromLView(lView) {
+  function isModeSwitcherInstance(obj) {
+    return Boolean(
+      obj &&
+        typeof obj === "object" &&
+        !Array.isArray(obj) &&
+        !(typeof Node !== "undefined" && obj instanceof Node) &&
+        obj.bardModeService &&
+        typeof obj.bardModeService === "object" &&
+        typeof obj.togglePopover === "function" &&
+        typeof obj.startNewConversation === "function"
+    );
+  }
+
+  function extractModeSwitcherFromLView(lView, expectedHostEl) {
     if (!Array.isArray(lView)) return null;
-    const ctx8 = lView[8];
-    if (
-      ctx8 &&
-      typeof ctx8 === "object" &&
-      !Array.isArray(ctx8) &&
-      ctx8.bardModeService &&
-      typeof ctx8.startNewConversation === "function"
-    ) {
-      return ctx8;
+    if (isModeSwitcherInstance(lView[8])) return lView[8];
+    if (Array.isArray(lView[15]) && isModeSwitcherInstance(lView[15][8])) {
+      return lView[15][8];
     }
+
+    // Scan ALL slots (Gemini parent LViews routinely have 250+ slots!)
     let fallback = null;
-    const limit = Math.min(lView.length, 90);
-    for (let i = 0; i < limit; i++) {
+    for (let i = 0; i < lView.length; i++) {
       const slot = lView[i];
       if (!slot || typeof slot !== "object") continue;
       if (Array.isArray(slot)) {
-        const subCtx = slot[8];
-        if (
-          subCtx &&
-          typeof subCtx === "object" &&
-          !Array.isArray(subCtx) &&
-          subCtx.bardModeService &&
-          typeof subCtx.startNewConversation === "function"
-        ) {
-          return subCtx;
+        const slotHost = Array.isArray(slot[0]) ? slot[0][0] : slot[0];
+        if (expectedHostEl && slotHost === expectedHostEl && isModeSwitcherInstance(slot[8])) {
+          return slot[8];
+        }
+        if (isModeSwitcherInstance(slot[8])) {
+          if (!fallback) fallback = slot[8];
+        } else if (Array.isArray(slot[15]) && isModeSwitcherInstance(slot[15][8])) {
+          if (!fallback) fallback = slot[15][8];
         }
         continue;
       }
-      if (typeof Node !== "undefined" && slot instanceof Node) continue;
-      if (slot.bardModeService && typeof slot.bardModeService === "object") {
-        if (typeof slot.startNewConversation === "function") return slot;
-        if (!fallback) fallback = slot;
+      if (isModeSwitcherInstance(slot)) {
+        return slot;
       }
     }
     return fallback;
@@ -805,23 +810,46 @@
     if (isNotebookHost) return null;
     const lViewMap = findAngularLViewMap();
 
-    // 1. Direct scan of Angular 18+ LView registry Map (window.default_BardChatUi.<vFc>)
+    // 1. Deep scan of Angular 18+ LView registry Map (recursing nested child LViews up to depth 4)
     if (lViewMap) {
       const matches = [];
-      for (const lv of lViewMap.values()) {
-        if (!Array.isArray(lv) || lv.length < 10) continue;
-        const ctx = lv[8];
-        if (
-          ctx &&
-          typeof ctx === "object" &&
-          !Array.isArray(ctx) &&
-          ctx.bardModeService &&
-          typeof ctx.bardModeService === "object" &&
-          typeof ctx.startNewConversation === "function"
-        ) {
-          const hostNode = lv[0] && typeof lv[0] === "object" ? lv[0] : null;
-          matches.push({ comp: ctx, hostEl: hostNode });
+      const seenComps = new Set();
+      const seenLViews = new Set();
+      const walkLView = (lv, depth) => {
+        if (!Array.isArray(lv) || depth > 4 || seenLViews.has(lv)) return;
+        seenLViews.add(lv);
+        const rawHost = lv[0];
+        const hostNode =
+          rawHost && typeof rawHost === "object" && !Array.isArray(rawHost)
+            ? rawHost
+            : null;
+        if (Array.isArray(lv[15]) && isModeSwitcherInstance(lv[15][8])) {
+          const c15 = lv[15][8];
+          if (!seenComps.has(c15)) {
+            seenComps.add(c15);
+            const h15 =
+              lv[15][0] && typeof lv[15][0] === "object" && !Array.isArray(lv[15][0])
+                ? lv[15][0]
+                : hostNode;
+            matches.push({ comp: c15, hostEl: h15 });
+          }
         }
+        for (let i = 0; i < lv.length; i++) {
+          const slot = lv[i];
+          if (!slot || typeof slot !== "object") continue;
+          if (Array.isArray(slot)) {
+            walkLView(slot, depth + 1);
+            continue;
+          }
+          if (isModeSwitcherInstance(slot) && !seenComps.has(slot)) {
+            seenComps.add(slot);
+            matches.push({ comp: slot, hostEl: hostNode });
+          }
+        }
+      };
+
+      for (const lv of lViewMap.values()) {
+        walkLView(lv, 0);
       }
       if (matches.length > 0) {
         matches.sort((a, b) => {
@@ -833,15 +861,20 @@
           return Number(bVis) - Number(aVis);
         });
         const best = matches[0];
+        const domHost =
+          best.hostEl ||
+          (typeof document.querySelector === "function"
+            ? document.querySelector("bard-mode-switcher")
+            : null);
         return {
           comp: best.comp,
-          hostEl: best.hostEl,
-          angularZone: findAngularZone(best.hostEl),
+          hostEl: domHost,
+          angularZone: findAngularZone(domHost),
         };
       }
     }
 
-    // 2. Host & descendant __ngContext__ lookup (handles numeric IDs, inline LView arrays & window.ng)
+    // 2. Host, ancestor & descendant __ngContext__ lookup (Google's exact `bys` formula + window.ng)
     if (typeof document.querySelectorAll !== "function") return null;
     const hosts = Array.from(document.querySelectorAll("bard-mode-switcher"));
     if (hosts.length === 0) return null;
@@ -865,8 +898,9 @@
       }
 
       const probeNodes = [hostEl];
+      if (hostEl.parentNode) probeNodes.push(hostEl.parentNode);
       if (typeof hostEl.querySelectorAll === "function") {
-        probeNodes.push(...Array.from(hostEl.querySelectorAll("*")).slice(0, 16));
+        probeNodes.push(...Array.from(hostEl.querySelectorAll("*")).slice(0, 20));
       }
 
       let fallbackCandidate = null;
@@ -886,7 +920,7 @@
             lView = null;
           }
           if (!lView) continue;
-          const found = extractModeSwitcherFromLView(lView);
+          const found = extractModeSwitcherFromLView(lView, hostEl);
           if (found) {
             if (typeof found.startNewConversation === "function") {
               return {
@@ -973,7 +1007,40 @@
 
   function cleanAngularModelTitle(rawItem) {
     if (!rawItem || typeof rawItem !== "object") return "";
-    const candidates = [rawItem.title, rawItem.Q5, rawItem.displayName]
+    // Gather known string fields plus any other short string properties on rawItem (handles Closure field swaps like title="Deeper analysis" + description/e3b/x8a="4 Neon")
+    const rawStrings = [
+      rawItem.e3b,
+      rawItem.x8a,
+      rawItem.description,
+      rawItem.Q5,
+      rawItem.title,
+      rawItem.displayName,
+    ];
+    for (const k of Object.keys(rawItem)) {
+      if (
+        k === "id" ||
+        k === "modeId" ||
+        k === "xG" ||
+        k === "modeCategory" ||
+        k === "ibc" ||
+        k === "S1" ||
+        k === "Bva" ||
+        k === "F7h" ||
+        k === "J6a" ||
+        k === "Pn" ||
+        k === "H2h" ||
+        k === "qSa" ||
+        k === "icon"
+      ) {
+        continue;
+      }
+      const v = rawItem[k];
+      if (typeof v === "string" && v.length > 0 && v.length <= 36) {
+        rawStrings.push(v);
+      }
+    }
+
+    const candidates = rawStrings
       .filter((v) => typeof v === "string")
       .map((v) =>
         v
@@ -989,8 +1056,20 @@
       if (/^(auto|自动)$/i.test(c)) return "Auto";
     }
     for (const c of candidates) {
-      if (/^\d+(?:\.\d+)?\s+\S+/.test(c) && !NON_MODEL_LABEL_RE.test(c)) {
+      if (
+        /^\d+(?:\.\d+)?\s+[A-Za-z][A-Za-z0-9.-]{1,22}(?:\s+(?:Experimental|Preview|Thinking|Lite|\d+(?:-\d+)?))?$/i.test(
+          c
+        ) &&
+        !NON_MODEL_LABEL_RE.test(c)
+      ) {
         return c;
+      }
+    }
+    const standaloneCodenameRe =
+      /^(?:Gemini\s+)?(Hydrogen|Neon|Carbon|Argon|Potassium|Flash(?:-Lite)?|Pro|Ultra|Thinking|Fast|快速|思考|进阶版|专业版)$/i;
+    for (const c of candidates) {
+      if (standaloneCodenameRe.test(c)) {
+        return c.replace(/^Gemini\s+/i, "").trim();
       }
     }
     const primary = candidates[0];
@@ -1106,11 +1185,53 @@
     }
   }
 
+  function isGeminiModeCategory(cat) {
+    return typeof cat === "string" && cat.startsWith("MODE_CATEGORY_");
+  }
+
+  function isUnlockedModeObject(x) {
+    return Boolean(
+      x &&
+        typeof x === "object" &&
+        typeof x.id === "string" &&
+        typeof x.title === "string" &&
+        isGeminiModeCategory(x.modeCategory)
+    );
+  }
+
+  function isGroupedMenuModeObject(x) {
+    return Boolean(
+      x &&
+        typeof x === "object" &&
+        typeof x.modeId === "string" &&
+        typeof x.title === "string" &&
+        isGeminiModeCategory(x.modeCategory)
+    );
+  }
+
   function readActiveModelBadgeFromAngular(comp) {
     if (!comp || typeof comp !== "object") return "";
+    const fullState = readAngularModeState(comp);
+    if (fullState && fullState.activeBadge) {
+      return fullState.activeBadge;
+    }
     let activeObj = null;
     let unlockedModes = null;
     const stringSignals = [];
+
+    if (comp.bardModeService && typeof comp.bardModeService === "object") {
+      for (const k of Object.getOwnPropertyNames(comp.bardModeService)) {
+        const subVal = comp.bardModeService[k];
+        if (!subVal || typeof subVal !== "object" || typeof subVal.subscribe !== "function") {
+          continue;
+        }
+        const { emitted, value } = readObservableSync(subVal);
+        if (emitted && !Array.isArray(value) && isUnlockedModeObject(value)) {
+          activeObj = value;
+          break;
+        }
+      }
+    }
 
     for (const key of Object.getOwnPropertyNames(comp)) {
       if (!isAngularSignalGetter(comp, key)) continue;
@@ -1121,49 +1242,16 @@
         continue;
       }
       if (!val) continue;
-      if (
-        typeof val === "object" &&
-        !Array.isArray(val) &&
-        typeof val.id === "string" &&
-        typeof val.title === "string" &&
-        ("modeCategory" in val || "gx" in val)
-      ) {
+      if (!activeObj && !Array.isArray(val) && isUnlockedModeObject(val)) {
         activeObj = val;
       } else if (
         Array.isArray(val) &&
         val.length > 0 &&
-        val.every(
-          (x) =>
-            x &&
-            typeof x === "object" &&
-            typeof x.id === "string" &&
-            typeof x.title === "string"
-        )
+        val.every((x) => isUnlockedModeObject(x))
       ) {
         unlockedModes = val;
       } else if (typeof val === "string" && val.length > 0 && val.length <= 64) {
         stringSignals.push(val);
-      }
-    }
-
-    if (!activeObj && comp.bardModeService && typeof comp.bardModeService === "object") {
-      for (const k of Object.getOwnPropertyNames(comp.bardModeService)) {
-        const subVal = comp.bardModeService[k];
-        if (!subVal || typeof subVal !== "object" || typeof subVal.subscribe !== "function") {
-          continue;
-        }
-        const { emitted, value } = readObservableSync(subVal);
-        if (
-          emitted &&
-          value &&
-          typeof value === "object" &&
-          !Array.isArray(value) &&
-          typeof value.id === "string" &&
-          typeof value.title === "string"
-        ) {
-          activeObj = value;
-          break;
-        }
       }
     }
 
@@ -1194,33 +1282,16 @@
 
   function extractModeItemsFromGroupedArray(arr) {
     if (!Array.isArray(arr) || arr.length === 0) return [];
-    if (
-      arr.every(
-        (x) =>
-          x &&
-          typeof x === "object" &&
-          typeof x.modeId === "string" &&
-          typeof x.title === "string"
-      )
-    ) {
+    if (arr.every((x) => isGroupedMenuModeObject(x))) {
       return arr;
     }
     const flattened = [];
     for (const group of arr) {
       if (!group || typeof group !== "object" || Array.isArray(group)) continue;
       for (const v of Object.values(group)) {
-        if (
-          Array.isArray(v) &&
-          v.some(
-            (x) =>
-              x &&
-              typeof x === "object" &&
-              typeof x.modeId === "string" &&
-              typeof x.title === "string"
-          )
-        ) {
+        if (Array.isArray(v) && v.some((x) => isGroupedMenuModeObject(x))) {
           for (const item of v) {
-            if (item && typeof item.modeId === "string" && typeof item.title === "string") {
+            if (isGroupedMenuModeObject(item)) {
               flattened.push(item);
             }
           }
@@ -1254,23 +1325,11 @@
         if (val.length === 0) continue;
         const first = val[0];
         if (!first || typeof first !== "object") continue;
-        if (
-          val.every(
-            (x) => x && typeof x.modeId === "string" && typeof x.title === "string"
-          )
-        ) {
+        if (val.every((x) => isGroupedMenuModeObject(x))) {
           if (val.length > signalMenuItems.length) {
             signalMenuItems = val;
           }
-        } else if (
-          val.every(
-            (x) =>
-              x &&
-              typeof x.id === "string" &&
-              typeof x.title === "string" &&
-              !("modeId" in x)
-          )
-        ) {
+        } else if (val.every((x) => isUnlockedModeObject(x) && !("modeId" in x))) {
           if (val.length > unlockedBaseModes.length) {
             unlockedBaseModes = val;
           }
@@ -1280,11 +1339,7 @@
           thinkingArrays.push(val);
         }
       } else if (typeof val === "object") {
-        if (
-          typeof val.id === "string" &&
-          typeof val.title === "string" &&
-          ("modeCategory" in val || "gx" in val)
-        ) {
+        if (isUnlockedModeObject(val)) {
           activeSignalMode = val;
         } else if ("thinkingLevel" in val && typeof val.title === "string") {
           activeThinkingObj = val;
@@ -1305,13 +1360,15 @@
         }
         const { emitted, value } = readObservableSync(subVal);
         if (!emitted || value == null) continue;
-        if (
-          typeof value === "object" &&
-          !Array.isArray(value) &&
-          typeof value.id === "string" &&
-          typeof value.title === "string"
-        ) {
+        if (!Array.isArray(value) && isUnlockedModeObject(value)) {
           activeBmsMode = value;
+        } else if (
+          Array.isArray(value) &&
+          unlockedBaseModes.length === 0 &&
+          value.length > 0 &&
+          value.every((x) => isUnlockedModeObject(x))
+        ) {
+          unlockedBaseModes = value;
         } else if (typeof value === "string" && value.startsWith("THINKING_LEVEL_")) {
           bmsThinkingEnum = value;
         }
@@ -1342,11 +1399,7 @@
           if (extracted.length > groupedMenuItems.length) {
             groupedMenuItems = extracted;
           }
-        } else if (
-          typeof value === "object" &&
-          typeof value.modeId === "string" &&
-          typeof value.title === "string"
-        ) {
+        } else if (!Array.isArray(value) && isGroupedMenuModeObject(value)) {
           activeObsModeItem = value;
         }
       }
@@ -2023,10 +2076,12 @@
     return { locked, selected: !locked && rawSelected };
   }
 
+  const SIDENAV_EXCLUSION_SELECTOR =
+    "project-sidenav-list, gem-nav-list-item, bard-sidenav-container, bard-sidenav, side-navigation-content, side-navigation-v2, potato-side-nav, mat-sidenav, nav, mat-snack-bar-container";
   const PANEL_QUERY_SELECTOR =
     'gem-popover, gem-menu, [data-test-id="thinking-level-list"], [role="menu"], .mat-mdc-menu-panel';
   const PANEL_ITEM_QUERY_SELECTOR =
-    'gem-menu-item, [data-mode-id], [data-test-id^="bard-mode-option-"], [data-test-id="thinking-level-option"], [data-test-id="thinking-level-header"], [role="menuitem"], [role="menuitemradio"], .mat-mdc-menu-item, button';
+    'gem-menu-item[data-mode-id], [data-mode-id], [data-test-id^="bard-mode-option-"], [data-test-id="thinking-level-option"], [data-test-id="thinking-level-header"], [role="menuitem"], [role="menuitemradio"], .mat-mdc-menu-item, button';
   const PANEL_PRIMARY_ITEM_SELECTOR =
     'gem-menu-item, [data-mode-id], [data-test-id^="bard-mode-option-"], [data-test-id="thinking-level-option"], [data-test-id="thinking-level-header"], [role="menuitem"], [role="menuitemradio"], .mat-mdc-menu-item';
 
@@ -2047,7 +2102,7 @@
       }
       if (
         typeof pane.querySelector === "function" &&
-        pane.querySelector("mat-snack-bar-container")
+        pane.querySelector("mat-snack-bar-container, project-sidenav-list")
       ) {
         continue;
       }
@@ -2060,6 +2115,12 @@
       if (typeof pane.querySelectorAll === "function") {
         const subMenus = Array.from(pane.querySelectorAll(PANEL_QUERY_SELECTOR));
         for (const m of subMenus) {
+          if (
+            typeof m.closest === "function" &&
+            m.closest(SIDENAV_EXCLUSION_SELECTOR)
+          ) {
+            continue;
+          }
           if (!seen.has(m) && isOverlayPaneVisible(m)) {
             seen.add(m);
             panels.push(m);
@@ -2073,6 +2134,13 @@
       for (const m of directMenus) {
         if (seen.has(m) || !isOverlayPaneVisible(m)) continue;
         if (
+          m.tagName &&
+          m.tagName.toLowerCase() === "gem-popover" &&
+          m.open === false
+        ) {
+          continue;
+        }
+        if (
           ptOverlay &&
           (ptOverlay === m ||
             (typeof ptOverlay.contains === "function" && ptOverlay.contains(m)))
@@ -2081,7 +2149,13 @@
         }
         if (
           typeof m.closest === "function" &&
-          m.closest("side-navigation-content, bard-sidenav, mat-sidenav, mat-snack-bar-container")
+          m.closest(SIDENAV_EXCLUSION_SELECTOR)
+        ) {
+          continue;
+        }
+        if (
+          typeof m.querySelector === "function" &&
+          m.querySelector("project-sidenav-list")
         ) {
           continue;
         }
@@ -2823,13 +2897,185 @@
       const seenChatKeys = new Set();
       const seenNbKeys = new Set();
 
-      // 1. Sidebar Notebooks
+      // 1. Full Notebooks Extraction (NgRx `bard-projects` In-Memory Store + Popover + Sidenav DOM)
+      const inMemoryNotebooks = [];
+      try {
+        let ngrxStore = null;
+        let projectsSvc = null;
+        const switcherEntry = findBardModeSwitcherEntry();
+        if (switcherEntry && switcherEntry.comp) {
+          for (const k of Object.getOwnPropertyNames(switcherEntry.comp)) {
+            const svc = switcherEntry.comp[k];
+            if (
+              svc &&
+              typeof svc === "object" &&
+              svc.store &&
+              typeof svc.store.select === "function" &&
+              typeof svc.store.subscribe === "function"
+            ) {
+              ngrxStore = svc.store;
+              if ("qT" in svc || typeof svc.G2b === "function") {
+                projectsSvc = svc;
+                break;
+              }
+            }
+          }
+        }
+        if (!ngrxStore) {
+          const lvMap = findAngularLViewMap();
+          if (lvMap) {
+            for (const lv of lvMap.values()) {
+              if (!Array.isArray(lv)) continue;
+              for (const cand of [lv[8], Array.isArray(lv[15]) ? lv[15][8] : null]) {
+                if (!cand || typeof cand !== "object") continue;
+                if (
+                  cand.store &&
+                  typeof cand.store.select === "function" &&
+                  typeof cand.store.subscribe === "function"
+                ) {
+                  ngrxStore = cand.store;
+                  break;
+                }
+                for (const k of Object.getOwnPropertyNames(cand)) {
+                  const sub = cand[k];
+                  if (
+                    sub &&
+                    typeof sub === "object" &&
+                    sub.store &&
+                    typeof sub.store.select === "function" &&
+                    typeof sub.store.subscribe === "function"
+                  ) {
+                    ngrxStore = sub.store;
+                    if ("qT" in sub || typeof sub.G2b === "function") {
+                      projectsSvc = sub;
+                    }
+                    break;
+                  }
+                }
+                if (ngrxStore) break;
+              }
+              if (ngrxStore) break;
+            }
+          }
+        }
+
+        if (ngrxStore) {
+          let snap = readObservableSync(ngrxStore);
+          let bp = snap.emitted && snap.value ? snap.value["bard-projects"] : null;
+          // Trigger idempotent loadProjects() if `bard-projects` hasn't hydrated yet
+          if (projectsSvc && typeof projectsSvc.G2b === "function") {
+            const hasList =
+              bp &&
+              Object.values(bp).some(
+                (v) => Array.isArray(v) && v.length > 0 && v[0] && typeof v[0].id === "string"
+              );
+            if (!hasList) {
+              try {
+                runInAngularZone(switcherEntry, () => projectsSvc.G2b());
+              } catch {
+                // ignore
+              }
+              await waitForCondition(() => {
+                const cur = readObservableSync(ngrxStore);
+                const curBp = cur.emitted && cur.value ? cur.value["bard-projects"] : null;
+                return Boolean(
+                  curBp &&
+                    Object.values(curBp).some(
+                      (v) =>
+                        Array.isArray(v) &&
+                        v.length > 0 &&
+                        v[0] &&
+                        typeof v[0].id === "string" &&
+                        typeof v[0].title === "string"
+                    )
+                );
+              }, 900, 60);
+              snap = readObservableSync(ngrxStore);
+              bp = snap.emitted && snap.value ? snap.value["bard-projects"] : null;
+            }
+          }
+
+          if (bp && typeof bp === "object") {
+            let bestProjectArray = [];
+            for (const val of Object.values(bp)) {
+              if (
+                Array.isArray(val) &&
+                val.length > bestProjectArray.length &&
+                val.every(
+                  (x) =>
+                    x &&
+                    typeof x === "object" &&
+                    typeof x.id === "string" &&
+                    typeof x.title === "string" &&
+                    !isGeminiModeCategory(x.modeCategory)
+                )
+              ) {
+                bestProjectArray = val;
+              }
+            }
+            if (bestProjectArray.length > 0) {
+              const sorted = [...bestProjectArray].sort(
+                (a, b) => Number(Boolean(b.isPinned || b.OGb)) - Number(Boolean(a.isPinned || a.OGb))
+              );
+              for (const p of sorted) {
+                const rawId = String(p.id || "").trim();
+                const cleanTitle = String(p.title || "").trim();
+                if (!rawId || !cleanTitle) continue;
+                const slug = rawId.replace(/^notebooks\//i, "");
+                const href = `https://gemini.google.com${getActiveAccountPrefix()}/notebook/${slug}`;
+                inMemoryNotebooks.push({
+                  slug,
+                  title: cleanTitle,
+                  href,
+                  pinned: Boolean(p.isPinned || p.OGb),
+                });
+              }
+            }
+          }
+        }
+      } catch (nbErr) {
+        console.warn("[GeminiBridge] NgRx bard-projects read warning:", nbErr);
+      }
+
       const nbLinks = Array.from(
-        sidenav.querySelectorAll(
+        document.querySelectorAll(
           'project-sidenav-list a[href*="/notebook/"], [data-test-id="project-item-button-gem"] a[href*="/notebook/"], a[href^="/notebook/"]'
         )
       );
 
+      // Index visible DOM anchors by normalized URL so in-memory items still reuse DOM click keys when available
+      const domAnchorByNormUrl = new Map();
+      nbLinks.forEach((aEl, idx) => {
+        const href = aEl.href || aEl.getAttribute("href") || "";
+        if (!href || href.includes("/notebooks/create")) return;
+        const domKey = `gem_nb_${idx}`;
+        aEl.setAttribute("data-companion-key", domKey);
+        const normUrl = normalizeComparableUrl(href);
+        if (normUrl && !domAnchorByNormUrl.has(normUrl)) {
+          domAnchorByNormUrl.set(normUrl, { aEl, domKey, href });
+        }
+      });
+
+      // Emit full in-memory NgRx Notebooks first (covers ALL notebooks beyond the sidebar's 3-5 item cap!)
+      inMemoryNotebooks.forEach((memNb, idx) => {
+        const normHref = normalizeComparableUrl(memNb.href);
+        if (!normHref || seenNbKeys.has(normHref)) return;
+        seenNbKeys.add(normHref);
+        const domMatch = domAnchorByNormUrl.get(normHref);
+        const itemId = domMatch ? domMatch.domKey : `ngrx_nb_${memNb.slug || idx}`;
+        const active = normalizeComparableUrl(location.href) === normHref;
+        notebooks.push({
+          id: itemId,
+          domKey: domMatch ? domMatch.domKey : undefined,
+          title: memNb.title,
+          subtitle: memNb.pinned ? "置顶 Notebook" : "Notebook",
+          href: domMatch ? domMatch.href : memNb.href,
+          kind: "notebook",
+          active,
+        });
+      });
+
+      // Append any remaining DOM-scraped sidebar or popover Notebook items
       nbLinks.forEach((aEl, idx) => {
         const href = aEl.href || aEl.getAttribute("href") || "";
         if (href.includes("/notebooks/create")) return;
@@ -2841,18 +3087,19 @@
           extractLeafParts(aEl)[0] ||
           "";
 
-        if (!title || /^(new notebook|all notebooks|新建笔记本|全部笔记本)$/i.test(title)) {
+        if (!title || /^(new notebook|all notebooks|manage|新建笔记本|全部笔记本|管理)$/i.test(title)) {
           return;
         }
 
-        const domKey = `gem_nb_${idx}`;
+        const domKey = aEl.getAttribute("data-companion-key") || `gem_nb_${idx}`;
         aEl.setAttribute("data-companion-key", domKey);
-        const dedup = href || title;
+        const normHref = href ? normalizeComparableUrl(href) : "";
+        const dedup = normHref || title;
         if (seenNbKeys.has(dedup)) return;
         seenNbKeys.add(dedup);
 
         const active =
-          (href && normalizeComparableUrl(location.href) === normalizeComparableUrl(href)) ||
+          (normHref && normalizeComparableUrl(location.href) === normHref) ||
           aEl.classList.contains("is-active") ||
           aEl.classList.contains("mdc-list-item--activated");
 
@@ -4765,17 +5012,52 @@
         triggerRealisticClick(spaAnchor);
         clicked = true;
       } else {
-        stashPendingNavigation(
-          "thread",
-          {
-            kind: item.kind,
-            title: item.title,
-            notebookTitle: item.kind === "notebook" ? item.title : undefined,
-          },
-          item.href
-        );
-        location.href = item.href;
-        return;
+        // Try Angular Router SPA navigation first so opening non-shortlisted Notebooks requires 0 full-page reload
+        let navigatedViaRouter = false;
+        try {
+          const parsedUrl = new URL(item.href, location.origin);
+          if (parsedUrl.origin === location.origin) {
+            const switcherEntry = findBardModeSwitcherEntry();
+            const comp = switcherEntry && switcherEntry.comp;
+            if (comp) {
+              for (const k of Object.getOwnPropertyNames(comp)) {
+                const candidateRouter = comp[k];
+                if (
+                  candidateRouter &&
+                  typeof candidateRouter === "object" &&
+                  typeof candidateRouter.navigateByUrl === "function"
+                ) {
+                  const routerPath =
+                    stripGoogleAccountPrefix(parsedUrl.pathname) +
+                    parsedUrl.search +
+                    parsedUrl.hash;
+                  await runInAngularZone(switcherEntry, () =>
+                    candidateRouter.navigateByUrl(routerPath)
+                  );
+                  navigatedViaRouter = true;
+                  clicked = true;
+                  break;
+                }
+              }
+            }
+          }
+        } catch {
+          navigatedViaRouter = false;
+        }
+
+        if (!navigatedViaRouter) {
+          stashPendingNavigation(
+            "thread",
+            {
+              kind: item.kind,
+              title: item.title,
+              notebookTitle: item.kind === "notebook" ? item.title : undefined,
+            },
+            item.href
+          );
+          location.href = item.href;
+          return;
+        }
       }
     }
 

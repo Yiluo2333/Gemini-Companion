@@ -1,6 +1,6 @@
 [package]
 name = "gemini-companion"
-version = "0.2.2"
+version = "0.2.3"
 description = "Material You Floating Gemini Desktop Companion"
 authors = ["Yiluo"]
 edition = "2021"

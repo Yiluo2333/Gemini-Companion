@@ -2,6 +2,9 @@
 
 基于 **Tauri v2 + React 18 + TypeScript + Rust** 构建的超轻量 Windows 桌面悬浮 AI 助手。通过后台持久化 **WebView2** 直接桥接 **Google Gemini 网页端登录态**（**无需申请或配置 API Key**），支持屏幕划词快捷胶囊、冻结框选截图批注与桌面贴图、本地 OCR 识别、多模态附件直传、模型与思考深度实时切换，以及网页端历史对话 / Google Notebook / Gems 双向同步。
 
+> **⚠️ 使用前必读（非官方工具与风险提示）**  
+> 本项目为个人开源桌面辅助工具，与 Google 官方无任何隶属或授权关系。程序基于本机真实 WebView2 浏览器加载官方网页（**零反代、零中转服务器、零凭据上传、零网络报文篡改**），但通过前端注入脚本辅助操作网页仍属于非官方自动化交互范畴，可能存在风控验证码拦截、高频受限或随网页改版暂时失效等风险。**仅供个人学习研究与日常效率辅助，下载使用前请务必阅读文末 [使用须知、潜在风险与免责声明](#️-使用须知潜在风险与免责声明)。**
+
 ---
 
 ## 下载与安装（推荐 · 免编译直接运行）
@@ -10,18 +13,16 @@
 
 | 安装包类型 | 文件名与直链下载 | 体积 | 适用场景说明 |
 | :--- | :--- | :--- | :--- |
-| **NSIS 安装包（推荐）** | [**`Gemini_Companion_0.2.2_x64-setup.exe`**](https://github.com/Yiluo2333/Gemini-Companion/releases/download/v0.2.2/Gemini_Companion_0.2.2_x64-setup.exe) | ~2.89 MB | 标准桌面安装向导，支持自定义安装路径、自动创建桌面与开始菜单快捷方式及一键卸载 |
-| **MSI 安装包** | [**`Gemini_Companion_0.2.2_x64_en-US.msi`**](https://github.com/Yiluo2333/Gemini-Companion/releases/download/v0.2.2/Gemini_Companion_0.2.2_x64_en-US.msi) | ~4.03 MB | Windows Installer 标准安装包，适合系统级部署与软件管理 |
-| **单文件便携版** | [**`gemini-companion.exe`**](https://github.com/Yiluo2333/Gemini-Companion/releases/download/v0.2.2/gemini-companion.exe) | ~7.94 MB | 免安装绿色单文件可执行程序，放入任意目录双击即可直接启动（需系统内置 WebView2 Runtime，Windows 11 默认自带） |
+| **NSIS 安装包（推荐）** | [**`Gemini_Companion_0.2.3_x64-setup.exe`**](https://github.com/Yiluo2333/Gemini-Companion/releases/download/v0.2.3/Gemini_Companion_0.2.3_x64-setup.exe) | ~2.9 MB | 标准桌面安装向导，支持自定义安装路径、自动创建桌面与开始菜单快捷方式及一键卸载 |
+| **MSI 安装包** | [**`Gemini_Companion_0.2.3_x64_en-US.msi`**](https://github.com/Yiluo2333/Gemini-Companion/releases/download/v0.2.3/Gemini_Companion_0.2.3_x64_en-US.msi) | ~4.0 MB | Windows Installer 标准安装包，适合系统级部署与软件管理 |
+| **单文件便携版** | [**`gemini-companion.exe`**](https://github.com/Yiluo2333/Gemini-Companion/releases/download/v0.2.3/gemini-companion.exe) | ~7.9 MB | 免安装绿色单文件可执行程序，放入任意目录双击即可直接启动（需系统内置 WebView2 Runtime，Windows 11 默认自带） |
 
-### v0.2.2 更新亮点
+### v0.2.3 更新亮点
 
-- **Angular 内存组件零点击模型直调引擎**：模型探测、模型切换与思考档位（Thinking Level）切换全面升级为直接读写 Gemini 网页端 `<bard-mode-switcher>` 组件 Signal 与 `bardModeService` 内存状态，全程零菜单点击、零弹层闪烁，彻底避开连续点击触发元素周期表彩蛋，同时兼容新版 `<gem-popover>` 兜底结构。
-- **完整模型名纯净展示**：加宽后的底部工具栏与快捷菜单直接显示完整模型名称（如 `Auto`、`4 Hydrogen`、`4 Neon`、`4 Carbon`），去除缩写与冗余描述副标题。
-- **按需路由分包与 LTO 体积瘦身**：四大窗口与功能抽屉全面切换 `React.lazy` 按需分包，剔除冗余旧版字体（仅保留 `.woff2`），并开启 Rust `lto = true` + `strip = true` 编译优化，大幅缩减安装包体积与轻量浮窗冷启动内存占用。
-- **异构多屏与高分屏（Mixed-DPI）精准校准**：增强跨显示器不同缩放比例下的 `WM_DPICHANGED` 二次窗口尺寸校准、多屏副任务栏识别、截图马赛克高分屏自适应，以及桌面贴图（Pin）物理坐标原位钉住与无损 HUD 交互。
-- **长推理 / Canvas / Deep Research 完整流式同步**：支持从 Monaco / CodeMirror 6 实例直接提取非虚拟化完整 Canvas 文档，增强 Deep Research、长思考（Thinking）与图片生成的流式保活，新增跨页导航状态暂存恢复与多 Google 账号 `/u/N/` 路由兼容。
-- **设置内一键检查更新与 GitHub Actions 自动构建**：设置面板新增版本检测与一键下载入口，仓库接入 GitHub Actions 持续集成（`ci.yml`）与 Tag 自动打包发布（`release.yml`）流水线。
+- **精准唯一定位 `<bard-mode-switcher>` 原生内存切换**：深度递归扫描 Angular 18+ 嵌套 `LView` 视图树并通过 `togglePopover` 特征唯一锁定真实模式切换组件，兼容灰度账号字段映射，实现 `Auto` / `4 Hydrogen` / `4 Neon` 及 `Low / Medium / High` 思考档位一次即准的毫秒级无感切换。
+- **NgRx 内存全量 Notebook 与 Gems 列表同步**：直接从网页端 NgRx `bard-projects` 状态树读取全部 Google Notebook（自动置顶优先并支持 SPA 路由直达），解除右键快捷菜单的列表截断限制。
+- **完整模型名纯净展示与底层网页窗常驻修复**：工具栏胶囊与右键菜单直接展示完整模型名称（去除缩写与描述副标题），修复已登录状态下打开底层网页会话窗切换模型时窗口自动收起的问题。
+- **按需路由分包、Mixed-DPI 校准与长推理同步**：保留 `React.lazy` 按需分包与 Rust `lto = true` 体积优化、异构多显示器 DPI 物理坐标校准，以及 Canvas / Deep Research / Thinking 完整流式同步。
 
 ### 首次启动与账号登录说明
 
@@ -120,8 +121,8 @@ npm run tauri build
 编译完成后，会在本地 `src-tauri/target/release/` 目录下生成以下三类产物（该目录已被 `.gitignore` 忽略，执行完构建命令后即在本地生成）：
 
 - **单文件可执行程序**：`src-tauri/target/release/gemini-companion.exe`
-- **NSIS 安装包**：`src-tauri/target/release/bundle/nsis/Gemini Companion_0.2.0_x64-setup.exe`
-- **MSI 安装包**：`src-tauri/target/release/bundle/msi/Gemini Companion_0.2.0_x64_en-US.msi`
+- **NSIS 安装包**：`src-tauri/target/release/bundle/nsis/Gemini Companion_0.2.3_x64-setup.exe`
+- **MSI 安装包**：`src-tauri/target/release/bundle/msi/Gemini Companion_0.2.3_x64_en-US.msi`
 
 ---
 
@@ -165,3 +166,26 @@ Gemini-Companion/
     ├── Cargo.toml                      # Rust 依赖配置与 Release 编译优化选项
     └── tauri.conf.json                 # Tauri 窗口标识、构建与打包配置
 ```
+
+---
+
+## ⚠️ 使用须知、潜在风险与免责声明
+
+在使用本项目前，请您仔细阅读并充分理解以下说明：
+
+1. **非官方独立项目声明**
+   - **Gemini Companion** 为个人开发的免费开源桌面效率辅助工具，与 **Google LLC** 及其关联公司不存在任何隶属、合作、赞助、授权或官方背书关系。
+   - 文中提及的 `Google`、`Gemini`、`NotebookLM` 等产品名称与相关商标均归 Google LLC 所有。
+
+2. **技术实现边界与本地隐私说明（零反代 / 零中转）**
+   - **不涉及反向代理（No Reverse Proxy / No 2API）**：本项目**不会**提取您的 Cookie 或 Session Token 搭建任何本地或远程 API 代理接口，**不会**向任何第三方服务器转发您的对话内容或账号凭据，亦**不会**拦截、伪造或篡改底层 `POST` 网络请求报文与防滥用校验头。
+   - **纯本机 WebView2 直连**：程序直接调用系统内置的 Microsoft Edge WebView2 在您本机运行真实的 `https://gemini.google.com/app` 官方网页；登录 Cookie、浏览配置及本地会话缓存仅保存在您电脑本机的 `%LOCALAPPDATA%\com.gemini.companion.desktop` 目录中。
+
+3. **潜在使用风险提示**
+   - **平台条款与账号风控风险**：尽管本工具运行于本机真实浏览器环境且不篡改网络协议包，但其核心交互仍依赖向网页端注入前端桥接脚本（`gemini_bridge.js`）来辅助读写页面组件状态。严格对照《Google 服务条款》字面约定，任何非手动直接操作官方界面的脚本辅助行为均处于非官方自动化交互范畴。若平台风控策略收紧，或您在短时间内进行异常高频提问、自动化刷量等操作，您的 Google 账号仍可能面临弹出人机验证、临时速率限制，乃至极端情况下的服务受限风险。建议使用日常人工提问频率，或自备测试账号体验。
+   - **网页端前端改版兼容风险**：由于工具直接对接 Gemini 网页版前端框架状态与 DOM 结构，当 Google 官方推送网页改版、混淆类名变更或 A/B 灰度测试时，可能出现模型切换、流式回复解析或列表同步暂时失灵的情况，需等待后续版本适配。
+   - **合规与商业场景建议**：本项目**仅限个人学习、技术交流与日常桌面效率辅助**。请勿将本工具用于多人群控、共享账号池、商业售卖、自动化批量抓取等用途；若您的场景涉及商业产品集成、企业生产环境或严格合规审计，请务必使用 Google 官方正式开放的 **[Gemini API](https://ai.google.dev/)**。
+
+4. **免责条款（AS-IS）**
+   - 本项目按「**原样（AS IS）**」开源提供，作者不对软件的持续可用性、特定用途适用性或零缺陷作出任何明示或暗示的保证。
+   - 下载、编译、安装或运行本软件，即视为您已充分知悉上述工作原理与潜在风险，并同意**自行承担使用本软件可能产生的一切后果**（包括但不限于账号出现验证/限流/状态异常、网页结构变动引发的解析错误或本地记录丢失等），项目作者及贡献者不对由此产生的任何直接、间接或附带损失承担责任。
