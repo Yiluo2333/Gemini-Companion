@@ -1,5 +1,7 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { useShallow } from "zustand/react/shallow";
+import { Check, Copy, Sparkles, X } from "lucide-react";
 import { ingestFilesIntoStore, useCompanionStore } from "../store/useCompanionStore";
 import { useWindowDrag } from "../utils/useWindowDrag";
 import { ContextMenu } from "./ContextMenu";
@@ -7,6 +9,9 @@ import geminiIconUrl from "../assets/gemini-icon.png";
 
 const STAGE_WIDTH = 488;
 const STAGE_HEIGHT = 432;
+export const TOAST_STAGE_WIDTH = 324;
+export const TOAST_STAGE_HEIGHT = 114;
+const TOAST_CARD_WIDTH = 248;
 const PRIMARY_MENU_WIDTH = 194;
 const SUBMENU_SPAN = 206; // 200px submenu + 6px gap
 
@@ -56,6 +61,10 @@ export const FloatingStar: React.FC<FloatingStarProps> = ({
     setContextMenuOpen,
     expandDirection,
     expandHorizontal,
+    completionToast,
+    dismissCompletionToast,
+    setActiveDrawer,
+    snippetCount,
   } = useCompanionStore(
     useShallow((s) => ({
       starSize: s.settings.starSize,
@@ -68,11 +77,29 @@ export const FloatingStar: React.FC<FloatingStarProps> = ({
       setContextMenuOpen: s.setContextMenuOpen,
       expandDirection: s.expandDirection,
       expandHorizontal: s.expandHorizontal,
+      completionToast: s.completionToast,
+      dismissCompletionToast: s.dismissCompletionToast,
+      setActiveDrawer: s.setActiveDrawer,
+      snippetCount: s.contextSnippets.length,
     }))
   );
 
   const [dragHover, setDragHover] = useState(false);
+  const [toastHovered, setToastHovered] = useState(false);
+  const [toastCopied, setToastCopied] = useState(false);
   const hoverExpandTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    setToastCopied(false);
+  }, [completionToast?.id]);
+
+  useEffect(() => {
+    if (!completionToast || toastHovered) return;
+    const timer = setTimeout(() => {
+      dismissCompletionToast();
+    }, 5200);
+    return () => clearTimeout(timer);
+  }, [completionToast, toastHovered, dismissCompletionToast]);
 
   const dragHandlers = useWindowDrag({
     isExpanded: false,
@@ -215,6 +242,132 @@ export const FloatingStar: React.FC<FloatingStarProps> = ({
     );
   }
 
+  if (completionToast) {
+    const starBox = starSize + 18;
+    const fallbackOffsetX =
+      expandHorizontal === "left" ? TOAST_STAGE_WIDTH - starBox : 0;
+    const fallbackOffsetY =
+      expandDirection === "up" ? TOAST_STAGE_HEIGHT - starBox : 0;
+
+    const resolvedOffsetX = starOffset ? starOffset.x : fallbackOffsetX;
+    const resolvedOffsetY = starOffset ? starOffset.y : fallbackOffsetY;
+
+    const starLeft = Math.max(
+      0,
+      Math.min(TOAST_STAGE_WIDTH - starSize, Math.round(resolvedOffsetX + 9))
+    );
+    const starTop = Math.max(
+      0,
+      Math.min(TOAST_STAGE_HEIGHT - starSize, Math.round(resolvedOffsetY + 9))
+    );
+
+    const openLeft = expandHorizontal === "left";
+    const cardLeft = openLeft
+      ? Math.max(6, starLeft - 8 - TOAST_CARD_WIDTH)
+      : Math.min(
+          TOAST_STAGE_WIDTH - TOAST_CARD_WIDTH - 6,
+          starLeft + starSize + 8
+        );
+
+    const alignBottom = expandDirection === "up";
+    const toastStyle: React.CSSProperties = alignBottom
+      ? {
+          left: `${Math.round(cardLeft)}px`,
+          bottom: `${Math.max(
+            6,
+            Math.min(TOAST_STAGE_HEIGHT - (starTop + starSize), 24)
+          )}px`,
+          width: `${TOAST_CARD_WIDTH}px`,
+        }
+      : {
+          left: `${Math.round(cardLeft)}px`,
+          top: `${Math.max(6, Math.min(starTop, 24))}px`,
+          width: `${TOAST_CARD_WIDTH}px`,
+        };
+
+    return (
+      <div
+        className="collapsed-ctx-stage"
+        onContextMenu={handleContextMenu}
+      >
+        <button
+          type="button"
+          className={`floating-star-btn anchored-star ${
+            isGenerating ? "generating" : ""
+          }`}
+          style={{
+            width: `${starSize}px`,
+            height: `${starSize}px`,
+            left: `${starLeft}px`,
+            top: `${starTop}px`,
+          }}
+          onClick={(e) => {
+            e.stopPropagation();
+            dismissCompletionToast();
+            setActiveDrawer("chat");
+            onExpand();
+          }}
+        >
+          <GeminiStarSvg size={starSize} className="star-svg" />
+          <span className="unread-dot" />
+        </button>
+
+        <div
+          className="completion-toast-card"
+          style={toastStyle}
+          data-no-drag="true"
+          onMouseEnter={() => setToastHovered(true)}
+          onMouseLeave={() => setToastHovered(false)}
+          onClick={() => {
+            dismissCompletionToast();
+            setActiveDrawer("chat");
+            onExpand();
+          }}
+        >
+          <div className="completion-toast-header">
+            <span className="completion-toast-title">
+              <Sparkles size={11} />
+              <span>回复已完成</span>
+              {completionToast.model ? (
+                <span className="completion-toast-model">
+                  · {completionToast.model}
+                </span>
+              ) : null}
+            </span>
+            <span className="completion-toast-actions">
+              <button
+                type="button"
+                className="completion-toast-icon-btn"
+                title="复制完整回复"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  invoke("copy_plain_text_to_clipboard", {
+                    text: completionToast.fullContent,
+                  }).catch(() => {});
+                  setToastCopied(true);
+                }}
+              >
+                {toastCopied ? <Check size={11} /> : <Copy size={11} />}
+              </button>
+              <button
+                type="button"
+                className="completion-toast-icon-btn"
+                title="关闭气泡"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  dismissCompletionToast();
+                }}
+              >
+                <X size={11} />
+              </button>
+            </span>
+          </div>
+          <div className="completion-toast-body">{completionToast.preview}</div>
+        </div>
+      </div>
+    );
+  }
+
   const dockClass =
     dockedSide === "right"
       ? "docked-right"
@@ -246,6 +399,11 @@ export const FloatingStar: React.FC<FloatingStarProps> = ({
       >
         <GeminiStarSvg size={starSize} className="star-svg" />
         {hasUnreadCompletion && <span className="unread-dot" />}
+        {snippetCount > 0 && !hasUnreadCompletion && (
+          <span className="star-snippet-badge" title={`暂存篮已收集 ${snippetCount} 段上下文`}>
+            {snippetCount}
+          </span>
+        )}
       </button>
     </div>
   );

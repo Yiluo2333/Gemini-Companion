@@ -9,6 +9,7 @@ import {
   ExternalLink,
   EyeOff,
   Gem,
+  Ghost,
   Lock,
   Magnet,
   Maximize2,
@@ -68,6 +69,9 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     loginWindowVisible,
     expandHorizontal,
     setLoadingWorkspace,
+    isTemporaryChat,
+    setTemporaryChatLocal,
+    isNotebookMode,
   } = useCompanionStore(
     useShallow((s) => ({
       isExpanded: s.isExpanded,
@@ -95,6 +99,9 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       loginWindowVisible: s.loginWindowVisible,
       expandHorizontal: s.expandHorizontal,
       setLoadingWorkspace: s.setLoadingWorkspace,
+      isTemporaryChat: s.isTemporaryChat,
+      setTemporaryChatLocal: s.setTemporaryChatLocal,
+      isNotebookMode: Boolean(s.authState.isNotebookMode),
     }))
   );
 
@@ -199,6 +206,16 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     createNewSession();
     setExpanded(true);
     invoke("gemini_new_chat").catch(() => {});
+  };
+
+  const handleToggleTemporaryChat = () => {
+    const next = !isTemporaryChat;
+    onClose();
+    cancelActiveGenerationIfRunning();
+    setTemporaryChatLocal(next);
+    createNewSession();
+    setExpanded(true);
+    invoke("gemini_set_temporary_chat", { enabled: next }).catch(() => {});
   };
 
   const handleOpenNotebook = (nb: WebWorkspaceItem) => {
@@ -346,6 +363,21 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           </span>
           <span className="ctx-kbd">Ctrl+N</span>
         </button>
+
+        {!isNotebookMode && (
+          <button
+            type="button"
+            className={`ctx-item ${isTemporaryChat ? "active" : ""}`}
+            onMouseEnter={scheduleCloseSubMenu}
+            onClick={handleToggleTemporaryChat}
+          >
+            <span className="ctx-item-left">
+              <Ghost size={13} />
+              <span>{isTemporaryChat ? "退出临时无痕对话" : "开启临时无痕对话"}</span>
+            </span>
+            {isTemporaryChat && <Check size={12.5} color="var(--md-primary)" />}
+          </button>
+        )}
 
         <div className="ctx-divider" />
 

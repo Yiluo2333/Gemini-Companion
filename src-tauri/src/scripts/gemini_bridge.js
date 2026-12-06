@@ -5128,6 +5128,7 @@
       hasGuestComposer,
       currentModel: detectCurrentModelBadge(),
       isNotebookMode: isNotebookHost,
+      isTemporaryChat: detectTemporaryChatActive(),
       url: location.href,
     };
   }
@@ -6215,6 +6216,149 @@
     } else {
       location.href = getGeminiAppHomeUrl();
     }
+    setTimeout(() => reportStatusInternal(true), 120);
+  }
+
+  let cachedTempChatHolder = null;
+  function findTempChatSignalHolder() {
+    if (cachedTempChatHolder && typeof cachedTempChatHolder.isTemporaryChat === "function") {
+      try {
+        const v = cachedTempChatHolder.isTemporaryChat();
+        if (typeof v === "boolean") return cachedTempChatHolder;
+      } catch {
+        cachedTempChatHolder = null;
+      }
+    }
+    const lvMap = findAngularLViewMap();
+    if (!lvMap) return null;
+    const walk = (lv, d) => {
+      if (!Array.isArray(lv) || d > 4) return null;
+      for (let i = 10; i < Math.min(lv.length, 90); i++) {
+        const s = lv[i];
+        if (!s || typeof s !== "object") continue;
+        if (Array.isArray(s)) {
+          if (s.length >= 15 && typeof s[1] === "object") {
+            const sub = walk(s, d + 1);
+            if (sub) return sub;
+          }
+          continue;
+        }
+        if ("isTemporaryChat" in s && typeof s.isTemporaryChat === "function") {
+          try {
+            if (typeof s.isTemporaryChat() === "boolean") {
+              cachedTempChatHolder = s;
+              return s;
+            }
+          } catch {
+            // ignore
+          }
+        }
+      }
+      return null;
+    };
+    for (const [, lv] of lvMap.entries()) {
+      const hit = walk(lv, 0);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  function findConversationServiceInstance() {
+    const lvMap = findAngularLViewMap();
+    if (!lvMap) return null;
+    for (const [, lv] of lvMap.entries()) {
+      if (!Array.isArray(lv)) continue;
+      for (let i = 10; i < Math.min(lv.length, 90); i++) {
+        const s = lv[i];
+        if (
+          s &&
+          typeof s === "object" &&
+          !Array.isArray(s) &&
+          s.bardModeService &&
+          typeof s.startNewConversation === "function" &&
+          typeof s.togglePopover !== "function"
+        ) {
+          let src = "";
+          try {
+            src = Function.prototype.toString.call(s.startNewConversation);
+          } catch {
+            src = "";
+          }
+          if (src.includes("isTemporaryChat")) {
+            return { svc: s, lView: lv };
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  function detectTemporaryChatActive() {
+    if (isNotebookHost) return false;
+    const holder = findTempChatSignalHolder();
+    if (holder) {
+      try {
+        return Boolean(holder.isTemporaryChat());
+      } catch {
+        // fall through to DOM
+      }
+    }
+    const btn = document.querySelector(
+      'temp-chat-button button, [data-test-id="temp-chat-button-container"] button'
+    );
+    if (btn) {
+      const aria = (btn.getAttribute("aria-label") || "").toLowerCase();
+      if (
+        aria.includes("turn off") ||
+        aria.includes("关闭临时") ||
+        aria.includes("退出临时") ||
+        btn.getAttribute("aria-pressed") === "true"
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function setTemporaryChatInternal(targetEnabled) {
+    if (isNotebookHost) return;
+    const cur = detectTemporaryChatActive();
+    const want = typeof targetEnabled === "boolean" ? targetEnabled : !cur;
+    if (cur === want) {
+      reportStatusInternal(true);
+      return;
+    }
+    if (activeStreamAbort) {
+      activeStreamAbort.aborted = true;
+      if (typeof activeStreamAbort.cleanup === "function") {
+        activeStreamAbort.cleanup();
+      }
+      activeStreamAbort = null;
+    }
+
+    const tempBtn = document.querySelector(
+      'temp-chat-button button, [data-test-id="temp-chat-button-container"] button'
+    );
+    if (tempBtn) {
+      tempBtn.click();
+      await waitForCondition(() => detectTemporaryChatActive() === want, 450, 35);
+    }
+
+    if (detectTemporaryChatActive() !== want) {
+      const convEntry = findConversationServiceInstance();
+      if (convEntry && convEntry.svc) {
+        try {
+          runInAngularZone({ comp: convEntry.svc, lView: convEntry.lView }, () => {
+            convEntry.svc.startNewConversation({ isTemporaryChat: want });
+          });
+          await waitForCondition(() => detectTemporaryChatActive() === want, 450, 35);
+        } catch (err) {
+          console.warn("[GeminiBridge] startNewConversation(isTemporaryChat) error:", err);
+        }
+      }
+    }
+
+    reportStatusInternal(true);
   }
 
   // ---- Native Gemini Listen / Web Speech TTS Integration (P2-4) ----
@@ -6732,6 +6876,7 @@
     sendPrompt: sendPromptInternal,
     stopGeneration: stopGenerationInternal,
     newChat: newChatInternal,
+    setTemporaryChat: setTemporaryChatInternal,
     switchModel: switchModelInternal,
     setThinkingLevel: setThinkingLevelInternal,
     discoverModels: discoverModelsInternal,

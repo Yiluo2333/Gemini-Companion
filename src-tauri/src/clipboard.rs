@@ -627,6 +627,111 @@ mod win_clip_guard {
             let _ = CloseClipboard();
         }
     }
+
+    pub fn set_unicode_text_silently(text: &str) -> bool {
+        if !open_clipboard_with_retry() {
+            return false;
+        }
+        unsafe {
+            let _ = EmptyClipboard();
+
+            let f_exclude =
+                RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
+            let f_hist = RegisterClipboardFormatW(w!("CanIncludeInClipboardHistory"));
+            let f_cloud = RegisterClipboardFormatW(w!("CanUploadToCloudClipboard"));
+            let zero_dword = 0u32.to_le_bytes();
+            if f_exclude != 0 {
+                set_hglobal_bytes(f_exclude, &zero_dword);
+            }
+            if f_hist != 0 {
+                set_hglobal_bytes(f_hist, &zero_dword);
+            }
+            if f_cloud != 0 {
+                set_hglobal_bytes(f_cloud, &zero_dword);
+            }
+
+            let mut utf16: Vec<u16> = text.encode_utf16().collect();
+            utf16.push(0);
+            let byte_slice =
+                std::slice::from_raw_parts(utf16.as_ptr() as *const u8, utf16.len() * 2);
+            set_hglobal_bytes(13, byte_slice); // 13 = CF_UNICODETEXT
+
+            let _ = CloseClipboard();
+        }
+        true
+    }
+
+    pub fn clipboard_has_trailing_paragraph_mark() -> bool {
+        if !open_clipboard_with_retry() {
+            return false;
+        }
+        let mut has_para_break = false;
+        unsafe {
+            let f_html = RegisterClipboardFormatW(w!("HTML Format"));
+            if f_html != 0 {
+                if let Ok(handle) = GetClipboardData(f_html) {
+                    let hmem = HGLOBAL(handle.0);
+                    if !hmem.0.is_null() {
+                        let size = GlobalSize(hmem).min(512 * 1024);
+                        if size > 0 {
+                            let ptr = GlobalLock(hmem);
+                            if !ptr.is_null() {
+                                let slice = std::slice::from_raw_parts(ptr as *const u8, size);
+                                let raw_html = String::from_utf8_lossy(slice);
+                                let _ = GlobalUnlock(hmem);
+                                let lower = raw_html.to_ascii_lowercase();
+                                if let Some(end_idx) = lower.rfind("<!--endfragment-->") {
+                                    let before_end = lower[..end_idx].trim_end();
+                                    if before_end.ends_with("</p>")
+                                        || before_end.ends_with("</div>")
+                                        || before_end.ends_with("</li>")
+                                        || before_end.ends_with("</h1>")
+                                        || before_end.ends_with("</h2>")
+                                        || before_end.ends_with("</h3>")
+                                        || before_end.ends_with("</h4>")
+                                    {
+                                        has_para_break = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !has_para_break {
+                let f_rtf = RegisterClipboardFormatW(w!("Rich Text Format"));
+                if f_rtf != 0 {
+                    if let Ok(handle) = GetClipboardData(f_rtf) {
+                        let hmem = HGLOBAL(handle.0);
+                        if !hmem.0.is_null() {
+                            let size = GlobalSize(hmem).min(512 * 1024);
+                            if size > 0 {
+                                let ptr = GlobalLock(hmem);
+                                if !ptr.is_null() {
+                                    let slice = std::slice::from_raw_parts(ptr as *const u8, size);
+                                    let nul_pos =
+                                        slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+                                    let rtf_str =
+                                        String::from_utf8_lossy(&slice[..nul_pos]).trim_end().to_string();
+                                    let _ = GlobalUnlock(hmem);
+                                    if let Some(without_brace) = rtf_str.strip_suffix('}') {
+                                        let tail = without_brace.trim_end();
+                                        if tail.ends_with("\\par") {
+                                            has_para_break = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let _ = CloseClipboard();
+        }
+        has_para_break
+    }
 }
 
 #[cfg(windows)]
@@ -737,12 +842,76 @@ fn simulate_ctrl_c() {
     }
 }
 
-/// Reads currently selected screen text safely:
-/// 1) Zero-clipboard Windows UI Automation (`IUIAutomationTextPattern::GetSelection`) first;
+#[cfg(windows)]
+fn ocr_context_around_cursor(sel_text: &str) -> (Option<String>, Option<String>, Option<String>) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+
+    if sel_text.chars().count() > 140 {
+        return (None, None, None);
+    }
+
+    let (cx, cy) = crate::capture::get_cursor_physical_pos();
+    let (vx, vy, vw, vh) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    if vw <= 100 || vh <= 100 {
+        return (None, None, None);
+    }
+
+    let crop_w = 760.min(vw);
+    let crop_h = 220.min(vh);
+    let rx = (cx - crop_w / 2).clamp(vx, (vx + vw - crop_w).max(vx));
+    let ry = (cy - crop_h / 2).clamp(vy, (vy + vh - crop_h).max(vy));
+
+    let Ok(data_url) =
+        crate::capture::capture_rect_png_data_url(rx, ry, crop_w as u32, crop_h as u32)
+    else {
+        return (None, None, None);
+    };
+    let Ok(ocr_raw) = crate::ocr::recognize_image_data_url(&data_url) else {
+        return (None, None, None);
+    };
+
+    let cleaned = ocr_raw.trim().to_string();
+    let sel_trim = sel_text.trim();
+    if cleaned.is_empty() || cleaned == sel_trim || cleaned.chars().count() <= sel_trim.chars().count()
+    {
+        return (None, None, None);
+    }
+
+    if let Some(byte_idx) = cleaned.find(sel_trim) {
+        let pre = &cleaned[..byte_idx];
+        let suf = &cleaned[byte_idx + sel_trim.len()..];
+        let pre_opt = if pre.trim().is_empty() {
+            None
+        } else {
+            Some(pre.to_string())
+        };
+        let suf_opt = if suf.trim().is_empty() {
+            None
+        } else {
+            Some(suf.to_string())
+        };
+        return (pre_opt, suf_opt, Some(cleaned));
+    }
+
+    (None, None, Some(cleaned))
+}
+
+/// Reads currently selected screen text AND surrounding context safely:
+/// 1) Zero-clipboard Windows UI Automation (`IUIAutomationTextPattern::GetSelection` + cloned `ITextRange` ±220 chars) first;
 /// 2) Skips `Ctrl+C` fallback on terminal/console windows to prevent accidental `SIGINT`;
 /// 3) Uses `GetClipboardSequenceNumber` + full multi-format HGLOBAL snapshot/restore
-///    with Win+V history suppression so images, files (`CF_HDROP`), and rich text are never lost.
-pub fn grab_selected_screen_text(app: &tauri::AppHandle) -> Option<String> {
+///    with Win+V history suppression, plus local offline cursor-strip OCR context fallback.
+pub fn grab_selected_screen_rich(app: &tauri::AppHandle) -> Option<crate::uia::RichSelectionData> {
     let Some(state) = app.try_state::<crate::windows::AppState>() else {
         return None;
     };
@@ -755,8 +924,8 @@ pub fn grab_selected_screen_text(app: &tauri::AppHandle) -> Option<String> {
     }
     let _in_flight_guard = crate::windows::AtomicFlagResetGuard(&state.selection_grab_in_flight);
 
-    if let Some(uia_text) = crate::uia::grab_selected_text_via_uia() {
-        return Some(uia_text);
+    if let Some(rich_uia) = crate::uia::grab_rich_selection_via_uia() {
+        return Some(rich_uia);
     }
 
     if crate::uia::is_foreground_own_process() || crate::uia::is_foreground_terminal_window() {
@@ -765,6 +934,7 @@ pub fn grab_selected_screen_text(app: &tauri::AppHandle) -> Option<String> {
 
     #[cfg(windows)]
     {
+        let (source_hwnd, source_title, source_process) = crate::uia::get_foreground_window_meta();
         let snapshot = win_clip_guard::snapshot_clipboard_formats();
         let seq_before = get_clipboard_sequence_number();
 
@@ -785,17 +955,266 @@ pub fn grab_selected_screen_text(app: &tauri::AppHandle) -> Option<String> {
             return None;
         }
 
-        let captured = read_clipboard_text();
+        let mut captured = read_clipboard_text();
+        if let Some(ref mut s) = captured {
+            if !s.ends_with(['\n', '\r']) && win_clip_guard::clipboard_has_trailing_paragraph_mark()
+            {
+                s.push_str("\r\n");
+            }
+        }
 
         if let Some(ref saved_formats) = snapshot {
             win_clip_guard::restore_clipboard_formats_silently(saved_formats);
         }
 
-        captured
+        let text = captured?;
+        if text.trim().is_empty() {
+            return None;
+        }
+
+        let (prefix_context, suffix_context, surrounding_context) = ocr_context_around_cursor(&text);
+        Some(crate::uia::RichSelectionData {
+            text,
+            prefix_context,
+            suffix_context,
+            surrounding_context,
+            source_title,
+            source_process,
+            source_hwnd,
+        })
     }
 
     #[cfg(not(windows))]
     {
         None
+    }
+}
+
+/// Focuses the original source `HWND`, pastes `text` over the active selection via `Ctrl+V`
+/// without polluting Windows clipboard history, and restores the user's prior clipboard snapshot.
+pub fn paste_text_to_hwnd_preserving_clipboard(
+    target_hwnd: isize,
+    text: &str,
+) -> Result<(), String> {
+    if text.is_empty() {
+        return Err("Empty replacement text".into());
+    }
+    if target_hwnd == 0 {
+        return Err("Missing target window handle".into());
+    }
+    if crate::uia::is_hwnd_own_process(target_hwnd) {
+        return Err("Target window belongs to companion process".into());
+    }
+
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            BringWindowToTop, GetAncestor, GetForegroundWindow, GetGUIThreadInfo, GetWindow,
+            GetWindowThreadProcessId, IsIconic, IsWindow, SendMessageTimeoutW,
+            SetForegroundWindow, ShowWindow, SwitchToThisWindow, GA_ROOT, GUITHREADINFO, GW_CHILD,
+            SMTO_ABORTIFHUNG, SW_RESTORE, WM_PASTE,
+        };
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+            KEYEVENTF_KEYUP, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU,
+            VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+        };
+
+        fn key_ev(vk: u16, up: bool) -> INPUT {
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: vk,
+                        wScan: 0,
+                        dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            }
+        }
+
+        unsafe {
+            let hwnd = HWND(target_hwnd as *mut _);
+            if !IsWindow(Some(hwnd)).as_bool() {
+                return Err("Source window has already been closed".into());
+            }
+            let target_root = {
+                let r = GetAncestor(hwnd, GA_ROOT);
+                if r.0.is_null() { hwnd } else { r }
+            };
+
+            let is_target_foreground = || {
+                let fg = GetForegroundWindow();
+                if fg.0.is_null() {
+                    return false;
+                }
+                if fg == hwnd || fg == target_root {
+                    return true;
+                }
+                let fg_root = GetAncestor(fg, GA_ROOT);
+                !fg_root.0.is_null() && fg_root == target_root
+            };
+
+            let snapshot = win_clip_guard::snapshot_clipboard_formats();
+            if !win_clip_guard::set_unicode_text_silently(text) {
+                return Err("Clipboard busy".into());
+            }
+
+            if IsIconic(target_root).as_bool() {
+                let _ = ShowWindow(target_root, SW_RESTORE);
+                std::thread::sleep(Duration::from_millis(35));
+            }
+
+            if !is_target_foreground() {
+                let cur_fg = GetForegroundWindow();
+                let fg_tid = if !cur_fg.0.is_null() {
+                    GetWindowThreadProcessId(cur_fg, None)
+                } else {
+                    0
+                };
+                let target_tid = GetWindowThreadProcessId(target_root, None);
+                let cur_tid = GetCurrentThreadId();
+
+                let attached_fg = fg_tid != 0
+                    && fg_tid != cur_tid
+                    && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+                let attached_target = target_tid != 0
+                    && target_tid != cur_tid
+                    && target_tid != fg_tid
+                    && AttachThreadInput(cur_tid, target_tid, true).as_bool();
+
+                // Hold VK_MENU across SetForegroundWindow to satisfy win32kfull CanForceForeground,
+                // then tap VK_LCONTROL before releasing VK_MENU so menu bars never activate.
+                let alt_down = [key_ev(VK_MENU, false)];
+                SendInput(1, alt_down.as_ptr(), std::mem::size_of::<INPUT>() as i32);
+
+                let _ = BringWindowToTop(target_root);
+                let _ = SetForegroundWindow(target_root);
+
+                let alt_mask_up = [
+                    key_ev(VK_LCONTROL, false),
+                    key_ev(VK_LCONTROL, true),
+                    key_ev(VK_MENU, true),
+                ];
+                SendInput(
+                    alt_mask_up.len() as u32,
+                    alt_mask_up.as_ptr(),
+                    std::mem::size_of::<INPUT>() as i32,
+                );
+
+                if !is_target_foreground() {
+                    SwitchToThisWindow(target_root, true);
+                }
+
+                if attached_target {
+                    let _ = AttachThreadInput(cur_tid, target_tid, false);
+                }
+                if attached_fg {
+                    let _ = AttachThreadInput(cur_tid, fg_tid, false);
+                }
+
+                for _ in 0..12 {
+                    if is_target_foreground() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(24));
+
+            if is_target_foreground() {
+                let is_down = |vk: u16| (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0;
+                let mut release_inputs: Vec<INPUT> = Vec::new();
+                for vk in [
+                    VK_MENU,
+                    VK_LMENU,
+                    VK_RMENU,
+                    VK_SHIFT,
+                    VK_LSHIFT,
+                    VK_RSHIFT,
+                    VK_CONTROL,
+                    VK_LCONTROL,
+                    VK_RCONTROL,
+                    VK_LWIN,
+                    VK_RWIN,
+                ] {
+                    if is_down(vk) {
+                        release_inputs.push(key_ev(vk, true));
+                    }
+                }
+                if !release_inputs.is_empty() {
+                    SendInput(
+                        release_inputs.len() as u32,
+                        release_inputs.as_ptr(),
+                        std::mem::size_of::<INPUT>() as i32,
+                    );
+                    std::thread::sleep(Duration::from_millis(12));
+                }
+
+                let paste_seq = [
+                    key_ev(VK_LCONTROL, false),
+                    key_ev(b'V' as u16, false),
+                    key_ev(b'V' as u16, true),
+                    key_ev(VK_LCONTROL, true),
+                ];
+                SendInput(
+                    paste_seq.len() as u32,
+                    paste_seq.as_ptr(),
+                    std::mem::size_of::<INPUT>() as i32,
+                );
+
+                // Allow target app (Chromium / Office / Electron / Win32 Edit) to complete async WM_PASTE read
+                std::thread::sleep(Duration::from_millis(135));
+            } else {
+                // Non-foreground fallback (e.g. display idle / focus-locked session):
+                // 1) Try UIA ValuePattern surgical selection replacement;
+                // 2) Send direct WM_PASTE to focused child control inside target window.
+                if !crate::uia::try_uia_replace_selection_in_hwnd(target_root.0 as isize, text) {
+                    let target_tid = GetWindowThreadProcessId(target_root, None);
+                    let mut paste_hwnd = hwnd;
+                    let mut gui = GUITHREADINFO {
+                        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if target_tid != 0 && GetGUIThreadInfo(target_tid, &mut gui).is_ok() {
+                        if !gui.hwndFocus.0.is_null() {
+                            paste_hwnd = gui.hwndFocus;
+                        }
+                    }
+                    if paste_hwnd == target_root {
+                        if let Ok(child) = GetWindow(target_root, GW_CHILD) {
+                            if !child.0.is_null() {
+                                paste_hwnd = child;
+                            }
+                        }
+                    }
+                    let _ = SendMessageTimeoutW(
+                        paste_hwnd,
+                        WM_PASTE,
+                        WPARAM(0),
+                        LPARAM(0),
+                        SMTO_ABORTIFHUNG,
+                        500,
+                        None,
+                    );
+                    std::thread::sleep(Duration::from_millis(60));
+                }
+            }
+
+            if let Some(ref saved) = snapshot {
+                win_clip_guard::restore_clipboard_formats_silently(saved);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (target_hwnd, text);
+        Err("Paste-back is supported on Windows".into())
     }
 }

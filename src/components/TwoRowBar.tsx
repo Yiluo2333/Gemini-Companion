@@ -2,11 +2,13 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { useShallow } from "zustand/react/shallow";
 import {
+  AppWindow,
   BookOpen,
   Camera,
   Check,
   ChevronDown,
   FileText,
+  Ghost,
   GripVertical,
   Loader2,
   Lock,
@@ -22,6 +24,7 @@ import {
   Settings,
   Sparkles,
   Square,
+  Trash2,
   X,
 } from "lucide-react";
 import {
@@ -31,7 +34,20 @@ import {
   useCompanionStore,
 } from "../store/useCompanionStore";
 import { GeminiStarSvg } from "./FloatingStar";
-import { GeminiModelOption, PromptTemplate } from "../types";
+import {
+  ActiveWindowCaptureResult,
+  ContextSnippet,
+  GeminiModelOption,
+  PromptTemplate,
+} from "../types";
+import {
+  POLISH_STYLE_PRESETS,
+  buildMarkedSurroundingContext,
+  buildSelectionActionPrompt,
+  formatSnippetShortBadge,
+  formatSnippetSourceLabel,
+  hasRichSurroundingContext,
+} from "../utils/contextFormatter";
 import { isSameModel } from "../utils/modelName";
 import type { SendPromptOptions } from "../windows/CompanionApp";
 
@@ -49,6 +65,8 @@ interface TwoRowBarProps {
 interface QuickIntentChip {
   id: string;
   label: string;
+  title?: string;
+  hideKbd?: boolean;
   onTrigger: () => void;
   loading?: boolean;
 }
@@ -75,6 +93,13 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
     setInputText,
     quotedText,
     setQuotedText,
+    contextSnippets,
+    addContextSnippet,
+    removeContextSnippet,
+    clearContextSnippets,
+    lastSourceHwnd,
+    lastSourceTitle,
+    lastSourceRawSelection,
     attachedImages,
     addAttachedImage,
     removeAttachedImage,
@@ -86,6 +111,10 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
     thinkingLevels,
     selectedThinkingLevel,
     setSelectedThinkingLevel,
+    isTemporaryChat,
+    setTemporaryChatLocal,
+    completionToast,
+    dismissCompletionToast,
     modelMenuOpen,
     setModelMenuOpen,
     slashMenuOpen,
@@ -109,6 +138,7 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
     activeGemTitle,
     promptTemplates,
     captureHotkey,
+    contextAwareSelection,
     hasHotkeyConflict,
   } = useCompanionStore(
     useShallow((s) => {
@@ -121,6 +151,13 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
         setInputText: s.setInputText,
         quotedText: s.quotedText,
         setQuotedText: s.setQuotedText,
+        contextSnippets: s.contextSnippets,
+        addContextSnippet: s.addContextSnippet,
+        removeContextSnippet: s.removeContextSnippet,
+        clearContextSnippets: s.clearContextSnippets,
+        lastSourceHwnd: s.lastSourceHwnd,
+        lastSourceTitle: s.lastSourceTitle,
+        lastSourceRawSelection: s.lastSourceRawSelection,
         attachedImages: s.attachedImages,
         addAttachedImage: s.addAttachedImage,
         removeAttachedImage: s.removeAttachedImage,
@@ -132,6 +169,10 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
         thinkingLevels: s.thinkingLevels,
         selectedThinkingLevel: s.selectedThinkingLevel,
         setSelectedThinkingLevel: s.setSelectedThinkingLevel,
+        isTemporaryChat: s.isTemporaryChat,
+        setTemporaryChatLocal: s.setTemporaryChatLocal,
+        completionToast: s.completionToast,
+        dismissCompletionToast: s.dismissCompletionToast,
         modelMenuOpen: s.modelMenuOpen,
         setModelMenuOpen: s.setModelMenuOpen,
         slashMenuOpen: s.slashMenuOpen,
@@ -158,6 +199,7 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
         activeGemTitle: s.activeGemTitle,
         promptTemplates: s.settings.promptTemplates,
         captureHotkey: s.settings.captureHotkey,
+        contextAwareSelection: s.settings.contextAwareSelection !== false,
         hasHotkeyConflict: hasConflictedHotkeySlot(s.hotkeyReport),
       };
     })
@@ -168,6 +210,22 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
   const lastModelDiscoverAtRef = useRef<number>(0);
   const [slashIndex, setSlashIndex] = useState(0);
   const [ocrLoading, setOcrLoading] = useState(false);
+  const [winCtxLoading, setWinCtxLoading] = useState(false);
+  const [intentStyleMode, setIntentStyleMode] = useState<"polish" | "replace" | null>(
+    null
+  );
+
+  useEffect(() => {
+    setIntentStyleMode(null);
+  }, [inputText, quotedText, attachedImages.length, isExpanded]);
+
+  useEffect(() => {
+    if (!completionToast || activeDrawer === "chat") return;
+    const t = setTimeout(() => {
+      dismissCompletionToast();
+    }, 5200);
+    return () => clearTimeout(t);
+  }, [completionToast, activeDrawer, dismissCompletionToast]);
 
   const popMenuUpward = expandDirection === "up";
 
@@ -309,52 +367,110 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
         : "";
 
     if (selectionBody) {
-      const runTextIntent = (title: string, prefix: string) => {
+      const singleSelectionSnippet =
+        !inputText.trim() &&
+        contextSnippets.length === 1 &&
+        contextSnippets[0].kind !== "window"
+          ? contextSnippets[0]
+          : null;
+
+      const targetHwnd =
+        singleSelectionSnippet?.sourceHwnd || lastSourceHwnd || null;
+      const rawOriginalText =
+        singleSelectionSnippet?.text ||
+        (inputSource === "selection" && inputText.trim()
+          ? inputText
+          : lastSourceRawSelection || selectionBody);
+
+      const snippetForPrompt: ContextSnippet = singleSelectionSnippet || {
+        id: "bar_inline_sel",
+        text: rawOriginalText,
+        sourceHwnd: targetHwnd || undefined,
+        sourceTitle: lastSourceTitle || undefined,
+        kind: "selection",
+      };
+
+      const canReplaceInSource = Boolean(
+        targetHwnd && targetHwnd !== 0 && contextSnippets.length <= 1
+      );
+
+      const runPresetAction = (actionId: string, autoReplace = false) => {
+        setIntentStyleMode(null);
+        setActiveDrawer("chat");
+        const { composedText, displayLabel } = buildSelectionActionPrompt(
+          actionId,
+          snippetForPrompt,
+          contextAwareSelection
+        );
         onSend({
-          overrideText: `${prefix}${selectionBody}`,
+          overrideText: composedText,
           overrideQuote: null,
-          displayText: `${title}：\n${selectionBody}`,
+          displayText: displayLabel,
           clearComposer: true,
+          autoReplaceHwnd:
+            autoReplace && targetHwnd ? targetHwnd : undefined,
+          autoReplaceOriginalRaw: autoReplace ? rawOriginalText : undefined,
         });
       };
-      return [
+
+      if (intentStyleMode === "polish" || intentStyleMode === "replace") {
+        const isReplace = intentStyleMode === "replace";
+        const modeTitle = isReplace ? "原位替换" : "润色";
+        return [
+          {
+            id: "style_back",
+            label: "←",
+            title: "返回上一级快捷操作 (Esc)",
+            hideKbd: true,
+            onTrigger: () => setIntentStyleMode(null),
+          },
+          ...POLISH_STYLE_PRESETS.map((preset, idx) => ({
+            id: `style_${intentStyleMode}_${preset.id}`,
+            label: `${preset.emoji} ${preset.shortLabel}`,
+            title: `${modeTitle} · ${preset.fullLabel}：${preset.title} (Alt+${idx + 2})`,
+            hideKbd: true,
+            onTrigger: () =>
+              runPresetAction(`${intentStyleMode}:${preset.id}`, isReplace),
+          })),
+        ];
+      }
+
+      const baseChips: QuickIntentChip[] = [
         {
           id: "txt_trans",
           label: "🌐 翻译",
-          onTrigger: () =>
-            runTextIntent(
-              "🌐 翻译",
-              "请将以下内容精准自然地翻译（中文译为地道英文，外文译为流畅中文，保留专业术语与格式）：\n\n"
-            ),
+          onTrigger: () => runPresetAction("translate", false),
         },
         {
           id: "txt_explain",
           label: "💡 解释",
-          onTrigger: () =>
-            runTextIntent(
-              "💡 解释",
-              "请通俗清晰地解释以下内容的核心含义、背景与关键细节：\n\n"
-            ),
+          onTrigger: () => runPresetAction("explain", false),
         },
         {
           id: "txt_polish",
-          label: "✨ 润色",
-          onTrigger: () =>
-            runTextIntent(
-              "✨ 润色",
-              "请润色并优化以下文本的表达，使其更清晰、地道、专业，并简要说明修改点：\n\n"
-            ),
-        },
-        {
-          id: "txt_sum",
-          label: "📝 总结",
-          onTrigger: () =>
-            runTextIntent(
-              "📝 总结",
-              "请提炼以下内容的核心结论，给出结构化要点总结：\n\n"
-            ),
+          label: "✨ 润色 ▾",
+          title: "点击选择润色风格（流畅 / 精炼 / 扩写 / 学术 / 商务 / 自然）",
+          onTrigger: () => setIntentStyleMode("polish"),
         },
       ];
+
+      if (canReplaceInSource) {
+        baseChips.push({
+          id: "txt_replace",
+          label: "⇄ 替换 ▾",
+          title: "点击选择改写风格并直接原位写回原窗口",
+          onTrigger: () => setIntentStyleMode("replace"),
+        });
+      }
+
+      baseChips.push({
+        id: "txt_sum",
+        label: "📝 总结",
+        hideKbd: canReplaceInSource,
+        onTrigger: () => runPresetAction("summarize", false),
+      });
+
+      return baseChips;
     }
 
     return [];
@@ -364,6 +480,12 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
     inputText,
     inputSource,
     quotedText,
+    contextSnippets,
+    lastSourceHwnd,
+    lastSourceTitle,
+    lastSourceRawSelection,
+    contextAwareSelection,
+    intentStyleMode,
     isGenerating,
     ocrLoading,
     onSend,
@@ -399,10 +521,17 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     const isIme = e.nativeEvent.isComposing || e.keyCode === 229;
 
-    // Alt+1..4 triggers dynamic intent chips
+    if (e.key === "Escape" && intentStyleMode && !isIme) {
+      e.preventDefault();
+      e.stopPropagation();
+      setIntentStyleMode(null);
+      return;
+    }
+
+    // Alt+1..9 triggers dynamic intent chips (including 6-style presets)
     if (e.altKey && !e.ctrlKey && !e.shiftKey && !isIme) {
       const digit = Number(e.key);
-      if (digit >= 1 && digit <= 4 && intentChips[digit - 1]) {
+      if (digit >= 1 && digit <= 9 && intentChips[digit - 1]) {
         e.preventDefault();
         intentChips[digit - 1].onTrigger();
         return;
@@ -495,6 +624,56 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
     invoke("gemini_new_chat").catch(() => {});
   };
 
+  const handleToggleTemporaryChat = () => {
+    const next = !isTemporaryChat;
+    cancelActiveGenerationIfRunning();
+    setTemporaryChatLocal(next);
+    createNewSession();
+    invoke("gemini_set_temporary_chat", { enabled: next }).catch(() => {});
+  };
+
+  const handleGrabActiveWindowContext = async () => {
+    if (winCtxLoading) return;
+    setWinCtxLoading(true);
+    try {
+      const winCtx = await invoke<ActiveWindowCaptureResult>(
+        "grab_active_window_context"
+      );
+      if (winCtx.visibleText && winCtx.visibleText.trim().length >= 12) {
+        addContextSnippet(
+          {
+            text: winCtx.title || "当前窗口",
+            surroundingContext: winCtx.visibleText.trim(),
+            sourceTitle: winCtx.title,
+            sourceProcess: winCtx.processName,
+            sourceHwnd: winCtx.hwnd,
+            kind: "window",
+          },
+          "append"
+        );
+      } else if (winCtx.screenshotDataUrl) {
+        addAttachedImage(winCtx.screenshotDataUrl);
+      } else if (winCtx.title) {
+        addContextSnippet(
+          {
+            text: winCtx.title,
+            surroundingContext: `窗口标题：${winCtx.title}`,
+            sourceTitle: winCtx.title,
+            sourceProcess: winCtx.processName,
+            sourceHwnd: winCtx.hwnd,
+            kind: "window",
+          },
+          "append"
+        );
+      }
+      useCompanionStore.getState().bumpFocusTick();
+    } catch (err) {
+      console.warn("grab_active_window_context error:", err);
+    } finally {
+      setWinCtxLoading(false);
+    }
+  };
+
   const handleStop = () => {
     cancelActiveGenerationIfRunning();
   };
@@ -513,6 +692,7 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
     Boolean(inputText.trim()) ||
     attachedImages.length > 0 ||
     attachedFiles.length > 0 ||
+    contextSnippets.length > 0 ||
     Boolean(quotedText);
 
   return (
@@ -550,8 +730,136 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
         </div>
       )}
 
-      {/* 引用追问上下文条 */}
-      {quotedText && (
+      {/* 长任务后台完成轻气泡横条（当面板展开但未打开对话抽屉时） */}
+      {completionToast && activeDrawer !== "chat" && (
+        <div
+          className="inline-completion-banner"
+          data-no-drag="true"
+          onClick={() => {
+            dismissCompletionToast();
+            setActiveDrawer("chat");
+          }}
+        >
+          <Sparkles size={11.5} style={{ flexShrink: 0, color: "var(--md-primary)" }} />
+          <span className="inline-completion-text" title={completionToast.preview}>
+            <strong>已完成：</strong>
+            {completionToast.preview}
+          </span>
+          <button
+            type="button"
+            className="quote-banner-close"
+            title="关闭提示"
+            onClick={(e) => {
+              e.stopPropagation();
+              dismissCompletionToast();
+            }}
+          >
+            <X size={11} />
+          </button>
+        </div>
+      )}
+
+      {/* 单段语境引用 / 多片段灵感暂存篮 */}
+      {contextSnippets.length === 1 ? (
+        (() => {
+          const single = contextSnippets[0];
+          const srcLabel = formatSnippetSourceLabel(single);
+          const markedCtx = contextAwareSelection
+            ? buildMarkedSurroundingContext(single)
+            : "";
+          const hasCtx =
+            single.kind === "window" ||
+            (contextAwareSelection && hasRichSurroundingContext(single));
+          const tip =
+            single.kind === "window"
+              ? `【已关联窗口】${srcLabel || single.text}\n\n${(
+                  single.surroundingContext || ""
+                ).slice(0, 320)}`
+              : markedCtx
+              ? `${srcLabel ? `【来源】${srcLabel}\n` : ""}【已关联前后文语境】\n${markedCtx}`
+              : single.text;
+          return (
+            <div className="quote-banner" data-no-drag="true" title={tip}>
+              {single.kind === "window" ? (
+                <AppWindow
+                  size={11.5}
+                  style={{ flexShrink: 0, color: "var(--md-primary)" }}
+                />
+              ) : (
+                <Quote
+                  size={11}
+                  style={{ flexShrink: 0, color: "var(--md-primary)" }}
+                />
+              )}
+              {hasCtx && (
+                <span className="snippet-ctx-tag">
+                  {single.kind === "window" ? "窗口语境" : "含语境"}
+                </span>
+              )}
+              <span className="quote-banner-text">
+                {single.text.replace(/\s+/g, " ")}
+              </span>
+              <button
+                type="button"
+                className="quote-banner-close"
+                title="取消引用"
+                onClick={() => clearContextSnippets()}
+              >
+                <X size={11} />
+              </button>
+            </div>
+          );
+        })()
+      ) : contextSnippets.length >= 2 ? (
+        <div className="snippet-basket" data-no-drag="true">
+          <div className="snippet-basket-chips">
+            {contextSnippets.map((snip, idx) => {
+              const srcLabel = formatSnippetSourceLabel(snip);
+              const marked = contextAwareSelection
+                ? buildMarkedSurroundingContext(snip)
+                : "";
+              const hasCtx =
+                snip.kind === "window" ||
+                (contextAwareSelection && Boolean(marked));
+              const tip =
+                snip.kind === "window"
+                  ? `【#${idx + 1} 窗口上下文】${srcLabel || snip.text}\n\n${(
+                      snip.surroundingContext || ""
+                    ).slice(0, 280)}`
+                  : `${srcLabel ? `【#${idx + 1} 来源】${srcLabel}\n` : ""}${
+                      marked
+                        ? `【前后文语境】\n${marked}`
+                        : `【选中内容】\n${snip.text}`
+                    }`;
+              return (
+                <div key={snip.id} className="snippet-chip" title={tip}>
+                  <span className="snippet-chip-idx">#{idx + 1}</span>
+                  {hasCtx && <span className="snippet-chip-dot" />}
+                  <span className="snippet-chip-text">
+                    {formatSnippetShortBadge(snip)}
+                  </span>
+                  <button
+                    type="button"
+                    className="file-chip-remove"
+                    title="移除此片段"
+                    onClick={() => removeContextSnippet(snip.id)}
+                  >
+                    <X size={9.5} />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+          <button
+            type="button"
+            className="snippet-clear-btn"
+            title="清空暂存篮全部片段"
+            onClick={() => clearContextSnippets()}
+          >
+            <Trash2 size={10.5} />
+          </button>
+        </div>
+      ) : quotedText ? (
         <div className="quote-banner" data-no-drag="true">
           <Quote size={11} style={{ flexShrink: 0, color: "var(--md-primary)" }} />
           <span className="quote-banner-text" title={quotedText}>
@@ -566,7 +874,7 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
             <X size={11} />
           </button>
         </div>
-      )}
+      ) : null}
 
       {/* 附图与本地文件芯片栏 */}
       {(attachedImages.length > 0 || attachedFiles.length > 0) && (
@@ -613,7 +921,7 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
         </div>
       )}
 
-      {/* 动态意图快捷芯片栏 (Alt+1~4) */}
+      {/* 动态意图快捷芯片栏 (Alt+1~9) */}
       {intentChips.length > 0 && (
         <div className="intent-chips-bar" data-no-drag="true">
           {intentChips.map((chip, idx) => (
@@ -622,12 +930,12 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
               type="button"
               className="intent-chip"
               disabled={chip.loading}
-              title={`点击执行或按 Alt+${idx + 1}`}
+              title={chip.title || `点击执行或按 Alt+${idx + 1}`}
               onClick={chip.onTrigger}
             >
               {chip.loading && <Loader2 size={10.5} className="spin-icon" />}
               <span>{chip.label}</span>
-              <kbd className="intent-chip-kbd">Alt+{idx + 1}</kbd>
+              {!chip.hideKbd && <kbd className="intent-chip-kbd">Alt+{idx + 1}</kbd>}
             </button>
           ))}
         </div>
@@ -648,8 +956,12 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
           rows={1}
           className={`dialog-textarea ${expandedComposer ? "expanded" : ""}`}
           placeholder={
-            quotedText
-              ? "针对引用片段追问，Enter 发送..."
+            contextSnippets.length >= 2
+              ? `已收集 ${contextSnippets.length} 段带语境片段，输入综合问题...`
+              : quotedText
+              ? "针对引用片段追问（已自动关联段落语境）..."
+              : isTemporaryChat
+              ? "临时无痕对话中（不保存历史与记忆）..."
               : isNotebookSession
               ? `在「${currentSessionTitle || "Notebook"}」中提问...`
               : attachedImages.length > 0 || attachedFiles.length > 0
@@ -727,6 +1039,20 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
             <Paperclip size={13} />
           </button>
 
+          <button
+            type="button"
+            className="icon-btn"
+            disabled={winCtxLoading}
+            title="一键关联当前活动窗口的标题与可见上下文（无文本树时自动截取窗口画面）"
+            onClick={() => void handleGrabActiveWindowContext()}
+          >
+            {winCtxLoading ? (
+              <Loader2 size={12.5} className="spin-icon" />
+            ) : (
+              <AppWindow size={13} />
+            )}
+          </button>
+
           {!isStandaloneNotebookHost && (
             <button
               type="button"
@@ -749,6 +1075,21 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
         </div>
 
         <div className="toolbar-group">
+          {!isStandaloneNotebookHost && (
+            <button
+              type="button"
+              className={`icon-btn temp-chat-btn ${isTemporaryChat ? "active" : ""}`}
+              title={
+                isTemporaryChat
+                  ? "当前处于临时无痕对话（不留历史与记忆）· 点击退出"
+                  : "开启临时无痕对话（不保存对话历史与个人记忆）"
+              }
+              onClick={handleToggleTemporaryChat}
+            >
+              <Ghost size={13.5} />
+            </button>
+          )}
+
           <button
             type="button"
             className="icon-btn"

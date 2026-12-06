@@ -23,11 +23,23 @@ import {
 } from "../store/useCompanionStore";
 import { useWindowDrag } from "../utils/useWindowDrag";
 import { isNativeFileDialogOpen, saveImageWithDialog } from "../utils/markdownExport";
-import { FloatingStar } from "../components/FloatingStar";
+import {
+  FloatingStar,
+  TOAST_STAGE_HEIGHT,
+  TOAST_STAGE_WIDTH,
+} from "../components/FloatingStar";
 import { TwoRowBar } from "../components/TwoRowBar";
 import { ContextMenu } from "../components/ContextMenu";
 import {
+  buildContextSnippetsPromptBlock,
+  buildSelectionActionPrompt,
+  cleanTextForInPlacePaste,
+  isAutoReplaceAction,
+  isSelectionPresetAction,
+} from "../utils/contextFormatter";
+import {
   AttachedFileItem,
+  ContextSnippet,
   ExpandDirection,
   ExpandHorizontal,
   GeminiAuthState,
@@ -37,6 +49,7 @@ import {
   GeminiThreadLoadedPayload,
   GeminiTtsStatePayload,
   HotkeyBindReport,
+  RichSelectionPayload,
   SelectionActionPayload,
 } from "../types";
 
@@ -78,6 +91,8 @@ export interface SendPromptOptions {
   overrideQuote?: string | null;
   displayText?: string;
   clearComposer?: boolean;
+  autoReplaceHwnd?: number;
+  autoReplaceOriginalRaw?: string;
 }
 
 const SELECTION_ACTION_PROMPTS: Record<string, { label: string; prefix: string }> = {
@@ -116,6 +131,8 @@ export const CompanionApp: React.FC = () => {
     setContextMenuOpen,
     expandedComposer,
     hasQuotedText,
+    contextSnippetsCount,
+    hasCompletionToast,
     attachedImagesCount,
     attachedFilesCount,
     lightbox,
@@ -152,7 +169,9 @@ export const CompanionApp: React.FC = () => {
       contextMenuPos: s.contextMenuPos,
       setContextMenuOpen: s.setContextMenuOpen,
       expandedComposer: s.expandedComposer,
-      hasQuotedText: Boolean(s.quotedText),
+      hasQuotedText: Boolean(s.quotedText) || s.contextSnippets.length > 0,
+      contextSnippetsCount: s.contextSnippets.length,
+      hasCompletionToast: Boolean(s.completionToast),
       attachedImagesCount: s.attachedImages.length,
       attachedFilesCount: s.attachedFiles.length,
       lightbox: s.lightbox,
@@ -186,6 +205,9 @@ export const CompanionApp: React.FC = () => {
   const ackedRequestIdsRef = useRef<Set<string>>(new Set());
   const ackWatchdogTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const ackHardTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoReplaceMapRef = useRef<
+    Map<string, { hwnd: number; originalRaw?: string }>
+  >(new Map());
   const htmlDropHandledAtRef = useRef<number>(0);
   const suppressBlurCollapseUntilRef = useRef<number>(0);
 
@@ -327,7 +349,7 @@ export const CompanionApp: React.FC = () => {
     const st = useCompanionStore.getState();
     const starBox = st.settings.starSize + 18;
 
-    if (!st.isExpanded && !st.contextMenuOpen) {
+    if (!st.isExpanded && !st.contextMenuOpen && !st.completionToast) {
       setEffectiveHeight((prev) => (prev === null ? prev : null));
       invoke<LayoutResult>("sync_companion_layout", {
         expanded: false,
@@ -348,6 +370,33 @@ export const CompanionApp: React.FC = () => {
             res.dockedSide,
             null,
             null
+          )
+        )
+        .catch(() => {});
+      return;
+    }
+
+    if (!st.isExpanded && !st.contextMenuOpen && st.completionToast) {
+      setEffectiveHeight((prev) => (prev === null ? prev : null));
+      invoke<LayoutResult>("sync_companion_layout", {
+        expanded: true,
+        logicalWidth: TOAST_STAGE_WIDTH,
+        logicalHeight: TOAST_STAGE_HEIGHT,
+        starBoxLogical: starBox,
+        edgeAutoHide: st.settings.edgeAutoHide,
+        cursorTargetLogical: null,
+        barHeightLogical: null,
+        preferredDrawerHeightLogical: null,
+        isCollapsedMenu: true,
+        logoOffsetsLogical: lastLogoOffsetsRef.current,
+      })
+        .then((res) =>
+          st.setLayoutInfo(
+            res.expandDirection,
+            res.expandHorizontal,
+            res.dockedSide,
+            res.starOffsetX,
+            res.starOffsetY
           )
         )
         .catch(() => {});
@@ -390,7 +439,7 @@ export const CompanionApp: React.FC = () => {
 
     let targetWidth = hasDrawer
       ? drawerDims.width
-      : st.settings.customPanelSize?.width || (st.settings.wideMode ? 480 : 356);
+      : st.settings.customPanelSize?.width || (st.settings.wideMode ? 480 : 384);
     let targetHeight = barHeightLogical;
 
     if (hasDrawer) {
@@ -477,6 +526,8 @@ export const CompanionApp: React.FC = () => {
     contextMenuOpen,
     expandedComposer,
     hasQuotedText,
+    contextSnippetsCount,
+    hasCompletionToast,
     lightbox,
     attachedImagesCount,
     attachedFilesCount,
@@ -590,9 +641,9 @@ export const CompanionApp: React.FC = () => {
           st.setExpandedComposer(false);
           return;
         }
-        if (st.quotedText) {
+        if (st.quotedText || st.contextSnippets.length > 0) {
           e.preventDefault();
-          st.setQuotedText(null);
+          st.clearContextSnippets();
           return;
         }
         if (st.activeDrawer !== "none") {
@@ -638,8 +689,18 @@ export const CompanionApp: React.FC = () => {
       const rawFiles = opts.overrideFiles ?? st.attachedFiles;
       const validFiles = rawFiles.filter((f) => Boolean(f.dataUrl));
       const quote = opts.overrideQuote !== undefined ? opts.overrideQuote : st.quotedText;
+      const activeSnippets =
+        opts.overrideQuote !== undefined ? [] : st.contextSnippets;
 
-      if (!rawText && imgs.length === 0 && validFiles.length === 0 && !quote) return;
+      if (
+        !rawText &&
+        imgs.length === 0 &&
+        validFiles.length === 0 &&
+        !quote &&
+        activeSnippets.length === 0
+      ) {
+        return;
+      }
 
       if (st.isGenerating || st.activeRequestId) {
         clearAckWatchdogs();
@@ -654,7 +715,15 @@ export const CompanionApp: React.FC = () => {
       if (st.settings.globalSystemPrompt.trim()) {
         parts.push(st.settings.globalSystemPrompt.trim());
       }
-      if (quote && quote.trim()) {
+      if (activeSnippets.length > 0) {
+        const snippetBlock = buildContextSnippetsPromptBlock(
+          activeSnippets,
+          st.settings.contextAwareSelection !== false
+        );
+        if (snippetBlock) {
+          parts.push(snippetBlock);
+        }
+      } else if (quote && quote.trim()) {
         const quotedLines = quote
           .trim()
           .split("\n")
@@ -664,6 +733,8 @@ export const CompanionApp: React.FC = () => {
       }
       if (rawText) {
         parts.push(rawText);
+      } else if (activeSnippets.length > 0) {
+        parts.push("请结合上述上下文片段进行分析与解答。");
       } else if (imgs.length > 0) {
         parts.push("请解析图片中的内容并给出解答。");
       } else if (validFiles.length > 0) {
@@ -672,6 +743,12 @@ export const CompanionApp: React.FC = () => {
 
       const composedPrompt = parts.join("\n\n");
       const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      if (opts.autoReplaceHwnd && opts.autoReplaceHwnd !== 0) {
+        autoReplaceMapRef.current.set(requestId, {
+          hwnd: opts.autoReplaceHwnd,
+          originalRaw: opts.autoReplaceOriginalRaw,
+        });
+      }
       const visibleContent = opts.displayText ?? rawText;
 
       st.startUserTurn(
@@ -1072,44 +1149,104 @@ export const CompanionApp: React.FC = () => {
     );
 
     unlisteners.push(
-      listen<string>("selection-grabbed", ({ payload }) => {
+      listen<RichSelectionPayload | string>("selection-grabbed", ({ payload }) => {
         const st = useCompanionStore.getState();
         suppressBlurCollapseUntilRef.current = Date.now() + 2500;
         st.setExpanded(true);
-        if (payload && payload.trim()) {
-          st.setInputText(payload.trim(), "selection");
+        const rich: RichSelectionPayload =
+          typeof payload === "string" ? { text: payload } : payload || { text: "" };
+        if (rich.text && rich.text.trim()) {
+          st.addContextSnippet(
+            {
+              ...rich,
+              text: rich.text,
+              kind: "selection",
+            },
+            st.contextSnippets.length > 0 ? "append" : "replace"
+          );
         }
         st.bumpFocusTick();
       })
     );
 
     unlisteners.push(
+      listen<RichSelectionPayload>("selection-snippet-collected", ({ payload }) => {
+        if (!payload?.text || !payload.text.trim()) return;
+        const st = useCompanionStore.getState();
+        st.addContextSnippet(
+          {
+            ...payload,
+            text: payload.text,
+            kind: "selection",
+          },
+          "append"
+        );
+      })
+    );
+
+    unlisteners.push(
       listen<SelectionActionPayload>("selection-action-triggered", ({ payload }) => {
         const st = useCompanionStore.getState();
-        const rawSelected = (payload?.text || "").trim();
-        if (!rawSelected) return;
+        const rawUntrimmed = payload?.text || "";
+        const rawTrimmed = rawUntrimmed.trim();
+        if (!rawTrimmed) return;
         suppressBlurCollapseUntilRef.current = Date.now() + 2500;
         st.setExpanded(true);
 
+        if (payload.sourceHwnd && payload.sourceHwnd !== 0) {
+          st.setLastSourceTarget(
+            payload.sourceHwnd,
+            payload.sourceTitle || null,
+            rawUntrimmed
+          );
+        }
+
+        const snippetObj: ContextSnippet = {
+          id: `act_${Date.now()}`,
+          text: rawUntrimmed,
+          prefixContext: payload.prefixContext,
+          suffixContext: payload.suffixContext,
+          surroundingContext: payload.surroundingContext,
+          sourceTitle: payload.sourceTitle,
+          sourceProcess: payload.sourceProcess,
+          sourceHwnd: payload.sourceHwnd,
+          kind: "selection",
+        };
+
         if (payload.action === "ask") {
-          st.setQuotedText(rawSelected);
+          st.addContextSnippet(
+            snippetObj,
+            st.contextSnippets.length > 0 ? "append" : "replace"
+          );
           st.bumpFocusTick();
           return;
         }
 
-        const preset = SELECTION_ACTION_PROMPTS[payload.action];
-        if (preset) {
+        const useCtx = st.settings.contextAwareSelection !== false;
+        if (
+          isSelectionPresetAction(payload.action) ||
+          SELECTION_ACTION_PROMPTS[payload.action]
+        ) {
+          const autoReplace = isAutoReplaceAction(payload.action);
+          const { composedText, displayLabel } = buildSelectionActionPrompt(
+            payload.action,
+            snippetObj,
+            useCtx
+          );
           st.setActiveDrawer("chat");
           void handleSendToGemini({
-            overrideText: `${preset.prefix}${rawSelected}`,
+            overrideText: composedText,
             overrideImages: [],
             overrideFiles: [],
             overrideQuote: null,
-            displayText: `${preset.label}：\n${rawSelected}`,
+            displayText: displayLabel,
             clearComposer: false,
+            autoReplaceHwnd:
+              autoReplace && payload.sourceHwnd ? payload.sourceHwnd : undefined,
+            autoReplaceOriginalRaw: autoReplace ? rawUntrimmed : undefined,
           });
         } else {
-          st.setInputText(rawSelected, "selection");
+          st.setInputText(rawTrimmed, "selection");
           st.bumpFocusTick();
         }
       })
@@ -1230,7 +1367,33 @@ export const CompanionApp: React.FC = () => {
             canvas: payload.canvas,
           });
           invoke("set_gemini_generating_state", { generating: false }).catch(() => {});
+
+          const replaceMeta = autoReplaceMapRef.current.get(payload.requestId);
+          if (replaceMeta && replaceMeta.hwnd) {
+            autoReplaceMapRef.current.delete(payload.requestId);
+            const afterSt = useCompanionStore.getState();
+            const astId = `ast_${payload.requestId}`;
+            const rawReply =
+              payload.markdown ||
+              afterSt.sessions
+                .flatMap((s) => s.messages)
+                .find((m) => m.id === astId)?.content ||
+              "";
+            const cleanReplacement = cleanTextForInPlacePaste(
+              rawReply,
+              replaceMeta.originalRaw
+            );
+            if (cleanReplacement.trim()) {
+              invoke("replace_text_in_source_window", {
+                hwnd: replaceMeta.hwnd,
+                text: cleanReplacement,
+              }).catch((err) => {
+                console.warn("Auto in-place replace error:", err);
+              });
+            }
+          }
         } else if (payload.type === "error") {
+          autoReplaceMapRef.current.delete(payload.requestId);
           recordAckedRequestId(payload.requestId);
           clearAckWatchdogs();
           finishAssistantStream(payload.requestId, {
@@ -1324,7 +1487,7 @@ export const CompanionApp: React.FC = () => {
   const drawerDims = getResolvedDrawerDimensions();
   const baseWidth = hasDrawer
     ? drawerDims.width
-    : customPanelSize?.width || (wideMode ? 480 : 356);
+    : customPanelSize?.width || (wideMode ? 480 : 384);
   const expandedShellWidth = lightbox
     ? Math.max(baseWidth, 460)
     : contextMenuOpen

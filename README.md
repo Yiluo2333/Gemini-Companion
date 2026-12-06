@@ -1,6 +1,6 @@
 # Gemini Companion
 
-基于 **Tauri v2 + React 18 + TypeScript + Rust** 构建的超轻量 Windows 桌面悬浮 AI 助手。通过后台持久化 **WebView2** 直接桥接 **Google Gemini 网页端登录态**（**无需申请或配置 API Key**），支持屏幕划词快捷胶囊、冻结框选截图批注与桌面贴图、本地 OCR 识别、多模态附件直传、模型与思考深度实时切换，以及网页端历史对话 / Google Notebook / Gems 双向同步。
+基于 **Tauri v2 + React 18 + TypeScript + Rust** 构建的超轻量 Windows 桌面悬浮 AI 助手。通过后台持久化 **WebView2** 直接桥接 **Google Gemini 网页端登录态**（**无需申请或配置 API Key**），支持语境感知划词胶囊、6 种风格原位润色替换、跨窗口灵感暂存篮、冻结框选截图批注与桌面贴图、本地 OCR 识别、多模态附件直传、模型与思考深度实时切换，以及临时无痕对话 / 历史会话 / Google Notebook / Gems 双向同步。
 
 > **⚠️ 使用前必读（非官方工具与风险提示）**  
 > 本项目为个人开源桌面辅助工具，与 Google 官方无任何隶属或授权关系。程序基于本机真实 WebView2 浏览器加载官方网页（**零反代、零中转服务器、零凭据上传、零网络报文篡改**），但通过前端注入脚本辅助操作网页仍属于非官方自动化交互范畴，可能存在风控验证码拦截、高频受限或随网页改版暂时失效等风险。**仅供个人学习研究与日常效率辅助，下载使用前请务必阅读文末 [使用须知、潜在风险与免责声明](#️-使用须知潜在风险与免责声明)。**
@@ -13,9 +13,17 @@
 
 | 安装包类型 | 文件名与直链下载 | 体积 | 适用场景说明 |
 | :--- | :--- | :--- | :--- |
-| **NSIS 安装包（推荐）** | [**`Gemini_Companion_0.2.3_x64-setup.exe`**](https://github.com/Yiluo2333/Gemini-Companion/releases/download/v0.2.3/Gemini_Companion_0.2.3_x64-setup.exe) | ~2.9 MB | 标准桌面安装向导，支持自定义安装路径、自动创建桌面与开始菜单快捷方式及一键卸载 |
-| **MSI 安装包** | [**`Gemini_Companion_0.2.3_x64_en-US.msi`**](https://github.com/Yiluo2333/Gemini-Companion/releases/download/v0.2.3/Gemini_Companion_0.2.3_x64_en-US.msi) | ~4.0 MB | Windows Installer 标准安装包，适合系统级部署与软件管理 |
-| **单文件便携版** | [**`gemini-companion.exe`**](https://github.com/Yiluo2333/Gemini-Companion/releases/download/v0.2.3/gemini-companion.exe) | ~7.9 MB | 免安装绿色单文件可执行程序，放入任意目录双击即可直接启动（需系统内置 WebView2 Runtime，Windows 11 默认自带） |
+| **NSIS 安装包（推荐）** | [**`Gemini_Companion_0.3.0_x64-setup.exe`**](https://github.com/Yiluo2333/Gemini-Companion/releases/download/v0.3.0/Gemini_Companion_0.3.0_x64-setup.exe) | ~3.0 MB | 标准桌面安装向导，支持自定义安装路径、自动创建桌面与开始菜单快捷方式及一键卸载 |
+| **MSI 安装包** | [**`Gemini_Companion_0.3.0_x64_en-US.msi`**](https://github.com/Yiluo2333/Gemini-Companion/releases/download/v0.3.0/Gemini_Companion_0.3.0_x64_en-US.msi) | ~4.1 MB | Windows Installer 标准安装包，适合系统级部署与软件管理 |
+| **单文件便携版** | [**`gemini-companion.exe`**](https://github.com/Yiluo2333/Gemini-Companion/releases/download/v0.3.0/gemini-companion.exe) | ~8.0 MB | 免安装绿色单文件可执行程序，放入任意目录双击即可直接启动（需系统内置 WebView2 Runtime，Windows 11 默认自带） |
+
+### v0.3.0 更新亮点
+
+- **语境感知智能划词（Context-Aware Selection）**：通过克隆 `IUIAutomationTextRange` 在后台静默提取选中词前后 `±220` 字段落语境（不改变页面视觉高亮、不触碰系统剪贴板），并在非标准控件下自动回退本地光标窄条离线 OCR；即便仅划选孤立短词（如古诗句中的“日照”或专业缩写），也能结合上下文精准释义与翻译。
+- **原位润色替换与一键写回原窗口（`⇄ 替换` / `↵ 写回原窗`）**：划词胶囊新增 `⇄ 替换`，对话流气泡新增 `↵ 写回原窗`；支持精确保留段首全角缩进（`　　`）与段末回车换行（融合 UIA 段落端点比对及 `HTML Format` / `RTF` 富文本段落标记识别），彻底杜绝 WPS / Word 等编辑器整段替换时吞并下一段，并在写回后完整还原用户剪贴板且不留 `Win+V` 历史记录。
+- **6 种可选润色与替换风格**：划词胶囊（点击直接执行默认流畅风格，鼠标悬停 `✨ 润色 ▾` / `⇄ 替换 ▾` 平滑展开第二行风格栏）与主面板动态意图芯片同步内置 **`✦ 流畅` / `✂️ 精炼` / `🔍 扩写` / `🎓 学术` / `💼 商务` / `💬 自然`** 六档预设风格。
+- **跨窗口灵感暂存篮与 `@窗口` 全文引用**：划词胶囊新增 `📥 暂存`，支持跨网页、PDF 与文档连续收集多条带来源标题与上下文的 `#1`、`#2` 片段芯片（折叠态悬浮球实时显示计数角标），主面板新增 `@窗口` 一键抓取当前活动窗口可见文本合并提问。
+- **临时无痕对话（Temporary Chat）与后台完成轻气泡**：工具栏与右键菜单新增无痕对话开关，双向联动 Gemini 网页端原生 `isTemporaryChat` 状态；悬浮窗收起期间长推理或 Deep Research 完成后，会在四角星旁浮现 5 秒摘要轻气泡，点击即可直达对话抽屉。
 
 ### v0.2.3 更新亮点
 
@@ -37,9 +45,9 @@
 - **丝滑桌面悬浮交互与高分屏自适应**
   - 纯净矢量四角星悬浮球，支持靠屏幕左右边缘自动半隐藏收纳（鼠标移近零抖动滑出），贴右边缘展开时保持向左 1:1 Logo 中心精准对齐。
   - 支持自由拖拽定位、面板边缘拖拽无级缩放、宽屏阅读模式切换，以及多显示器不同缩放比例下的高分屏 DPI 自适应。
-- **屏幕划词快捷动作胶囊**
-  - 采用 **Windows UI Automation 零剪贴板优先取词** + **多格式剪贴板无损快照恢复回退** 双引擎，不污染用户剪贴板历史。
-  - 鼠标划选文本后在光标旁弹出无焦点轻量胶囊（不抢占原窗口输入焦点），支持一键**翻译 / 解释 / 润色 / 总结 / 追问 / 复制**，点击外部区域或按 `Esc` 自动收起。
+- **语境感知划词胶囊、多风格改写与原位替换**
+  - 采用 **Windows UI Automation 零剪贴板优先取词（含前后段落语境静默提取）** + **多格式剪贴板无损快照恢复** 双引擎，不污染系统剪贴板与 `Win+V` 历史。
+  - 鼠标划选文本后在光标旁弹出无焦点轻量胶囊，支持一键**翻译 / 解释 / 润色 / 原位替换 / 总结 / 暂存 / 追问 / 复制**；悬停 `润色` 或 `替换` 可展开 **流畅、精炼、扩写、学术、商务、自然** 六种风格并保留原文档缩进与段落结构写回原窗口。
 - **屏幕冻结框选标注、桌面贴图（Pin）与本地 OCR 识别**
   - 触发截图后即时冻结当前屏幕画面并支持窗口边界智能吸附，内置矩形框、箭头、画笔、文字批注、像素级马赛克与 `Ctrl + Z` 撤销。
   - 支持将选区一键**钉在桌面置顶贴图（Pin）**、调用 Windows 原生引擎执行**本地离线 OCR 文字提取**、复制/保存图片，或直接带入悬浮窗提问。
@@ -65,6 +73,7 @@
 | `Alt + S` | 全局（可自定义） | 冻结当前屏幕进入框选截图、标注、桌面贴图与本地 OCR |
 | `Alt + Q` | 全局（可自定义） | 提取当前屏幕选中文本并直接带入悬浮窗引用提问 |
 | `Esc` | 截图 / 胶囊 / 面板内 | 取消框选截图、关闭划词胶囊/弹出菜单，或将未钉住的悬浮窗收起回悬浮球 |
+| `Alt + 1 ~ 9` | 悬浮面板展开时 | 一键触发当前动态快捷意图芯片或六种润色/替换风格 |
 | `Ctrl + N` | 悬浮面板展开时 | 一键开启全新对话（同步重置后台 Gemini 网页会话） |
 | `Ctrl + Shift + M` | 悬浮面板展开时 | 一键切换标准紧凑宽度 / 宽屏阅读模式 |
 
@@ -121,8 +130,8 @@ npm run tauri build
 编译完成后，会在本地 `src-tauri/target/release/` 目录下生成以下三类产物（该目录已被 `.gitignore` 忽略，执行完构建命令后即在本地生成）：
 
 - **单文件可执行程序**：`src-tauri/target/release/gemini-companion.exe`
-- **NSIS 安装包**：`src-tauri/target/release/bundle/nsis/Gemini Companion_0.2.3_x64-setup.exe`
-- **MSI 安装包**：`src-tauri/target/release/bundle/msi/Gemini Companion_0.2.3_x64_en-US.msi`
+- **NSIS 安装包**：`src-tauri/target/release/bundle/nsis/Gemini Companion_0.3.0_x64-setup.exe`
+- **MSI 安装包**：`src-tauri/target/release/bundle/msi/Gemini Companion_0.3.0_x64_en-US.msi`
 
 ---
 
@@ -144,7 +153,7 @@ Gemini-Companion/
 │   │   └── useCompanionStore.ts        # Zustand 全局状态管理与本地持久化同步
 │   ├── styles/                         # Material You 主题配色、动效与覆盖层样式
 │   ├── types/                          # 前后端通信协议与全局状态 TypeScript 类型定义
-│   ├── utils/                          # IndexedDB 会话存储、窗口拖拽、导出与模型名称格式化工具
+│   ├── utils/                          # IndexedDB 存储、语境与多风格提示组装 (contextFormatter.ts)、拖拽与导出工具
 │   ├── windows/
 │   │   ├── CompanionApp.tsx            # 主悬浮窗应用容器与多窗口事件协调
 │   │   ├── CaptureApp.tsx              # 屏幕冻结框选截图、标注画布、贴图触发与 OCR 交互窗口

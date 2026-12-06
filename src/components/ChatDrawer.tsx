@@ -22,6 +22,7 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  CornerDownLeft,
   Download,
   ExternalLink,
   FileCode2,
@@ -39,6 +40,7 @@ import {
 } from "lucide-react";
 import { useCompanionStore } from "../store/useCompanionStore";
 import { ChatMessage, GeminiCanvasData, NotebookPastChatItem } from "../types";
+import { cleanTextForInPlacePaste } from "../utils/contextFormatter";
 import {
   exportSessionToMarkdown,
   sanitizeFilename,
@@ -261,7 +263,11 @@ interface MessageRowProps {
   isGeneratingGlobal: boolean;
   isSpeakingThis: boolean;
   copiedMsgId: string | null;
+  replacedMsgId: string | null;
+  canPasteBack: boolean;
+  sourceWindowTitle: string | null;
   onCopyText: (msgId: string, text: string) => void;
+  onReplaceInSource: (msgId: string, text: string) => void;
   onEditUser: (msgId: string) => void;
   onRegenerate: (assistantMsgId: string) => void;
   onToggleSpeak: (msgId: string, text: string) => void;
@@ -275,7 +281,11 @@ const ChatMessageRow: React.FC<MessageRowProps> = memo(
     isGeneratingGlobal,
     isSpeakingThis,
     copiedMsgId,
+    replacedMsgId,
+    canPasteBack,
+    sourceWindowTitle,
     onCopyText,
+    onReplaceInSource,
     onEditUser,
     onRegenerate,
     onToggleSpeak,
@@ -482,6 +492,24 @@ const ChatMessageRow: React.FC<MessageRowProps> = memo(
                     <span>{copiedMsgId === msg.id ? "已复制" : "复制源码"}</span>
                   </button>
 
+                  {canPasteBack && !isGeneratingGlobal && (
+                    <button
+                      type="button"
+                      className="msg-action-link"
+                      title={`将此条结果原位粘贴替换至划词来源窗口${
+                        sourceWindowTitle ? `（${sourceWindowTitle}）` : ""
+                      }，自动还原原剪贴板`}
+                      onClick={() => onReplaceInSource(msg.id, msg.content)}
+                    >
+                      {replacedMsgId === msg.id ? (
+                        <Check size={10.5} />
+                      ) : (
+                        <CornerDownLeft size={10.5} />
+                      )}
+                      <span>{replacedMsgId === msg.id ? "已写回" : "写回原窗"}</span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     className={`msg-action-link ${isSpeakingThis ? "active-speak" : ""}`}
@@ -536,6 +564,8 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({ onRegenerate }) => {
     setSpeakingState,
     wideMode,
     updateSettings,
+    lastSourceHwnd,
+    lastSourceTitle,
   } = useCompanionStore(
     useShallow((s) => ({
       session: s.sessions.find((x) => x.id === s.currentSessionId),
@@ -554,6 +584,8 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({ onRegenerate }) => {
       setSpeakingState: s.setSpeakingState,
       wideMode: s.settings.wideMode,
       updateSettings: s.updateSettings,
+      lastSourceHwnd: s.lastSourceHwnd,
+      lastSourceTitle: s.lastSourceTitle,
     }))
   );
 
@@ -566,6 +598,7 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({ onRegenerate }) => {
   const prevMsgCountRef = useRef<number>(0);
 
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
+  const [replacedMsgId, setReplacedMsgId] = useState<string | null>(null);
   const [exportedSessionOk, setExportedSessionOk] = useState(false);
   const [showScrollBottomBtn, setShowScrollBottomBtn] = useState(false);
   const [selectionQuoteBar, setSelectionQuoteBar] = useState<{
@@ -573,6 +606,29 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({ onRegenerate }) => {
     x: number;
     y: number;
   } | null>(null);
+
+  const handleReplaceInSource = useCallback(
+    async (msgId: string, rawText: string) => {
+      const st = useCompanionStore.getState();
+      const targetHwnd = st.lastSourceHwnd;
+      if (!targetHwnd) return;
+      const clean = cleanTextForInPlacePaste(rawText, st.lastSourceRawSelection);
+      if (!clean.trim()) return;
+      try {
+        await invoke("replace_text_in_source_window", {
+          hwnd: targetHwnd,
+          text: clean,
+        });
+        setReplacedMsgId(msgId);
+        setTimeout(() => {
+          setReplacedMsgId((cur) => (cur === msgId ? null : cur));
+        }, 1600);
+      } catch (err) {
+        console.warn("Paste-back failed:", err);
+      }
+    },
+    []
+  );
 
   const messages = session?.messages || [];
   const pastChats = session?.pastChats || [];
@@ -1097,7 +1153,11 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({ onRegenerate }) => {
                 isGeneratingGlobal={isGenerating}
                 isSpeakingThis={isSpeaking && speakingMsgId === msg.id}
                 copiedMsgId={copiedMsgId}
+                replacedMsgId={replacedMsgId}
+                canPasteBack={Boolean(lastSourceHwnd)}
+                sourceWindowTitle={lastSourceTitle}
                 onCopyText={handleCopyText}
+                onReplaceInSource={handleReplaceInSource}
                 onEditUser={handleEditUser}
                 onRegenerate={handleRegenerateClick}
                 onToggleSpeak={handleToggleSpeak}

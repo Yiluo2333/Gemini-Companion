@@ -1,24 +1,52 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { Check } from "lucide-react";
+import { Check, ChevronDown } from "lucide-react";
+import { POLISH_STYLE_PRESETS } from "../utils/contextFormatter";
 
-type SelectionActionType = "translate" | "explain" | "polish" | "summarize" | "ask";
+type BaseActionType =
+  | "translate"
+  | "explain"
+  | "polish"
+  | "replace"
+  | "summarize"
+  | "collect"
+  | "ask";
 
 interface SelectionPopoverPayload {
   text?: string;
 }
 
 const ACTION_ITEMS: Array<{
-  action: SelectionActionType;
+  action: BaseActionType;
   emoji: string;
   label: string;
   title: string;
+  hasStyles?: boolean;
 }> = [
-  { action: "translate", emoji: "🌐", label: "翻译", title: "智能中英互译选中文本" },
-  { action: "explain", emoji: "💡", label: "解释", title: "通俗解释概念或代码" },
-  { action: "polish", emoji: "✨", label: "润色", title: "优化表达与润色文笔" },
+  { action: "translate", emoji: "🌐", label: "翻译", title: "结合语境中英互译选中文本" },
+  { action: "explain", emoji: "💡", label: "解释", title: "结合上下文解释含义或代码" },
+  {
+    action: "polish",
+    emoji: "✨",
+    label: "润色",
+    title: "点击直接流畅润色 · 悬停可选择精炼/扩写/学术/商务等风格",
+    hasStyles: true,
+  },
+  {
+    action: "replace",
+    emoji: "⇄",
+    label: "替换",
+    title: "点击直接原位润色替换 · 悬停可选择不同改写风格写回原窗口",
+    hasStyles: true,
+  },
   { action: "summarize", emoji: "📝", label: "总结", title: "提炼核心要点" },
+  {
+    action: "collect",
+    emoji: "📥",
+    label: "暂存",
+    title: "连同所在段落语境收入灵感暂存篮，可跨页连续收集后合并提问",
+  },
   { action: "ask", emoji: "💬", label: "追问", title: "带入悬浮窗补充追问" },
 ];
 
@@ -41,10 +69,14 @@ export const SelectionPopoverApp: React.FC = () => {
   const [text, setText] = useState<string>("");
   const [copied, setCopied] = useState<boolean>(false);
   const [hiddenOptimistic, setHiddenOptimistic] = useState<boolean>(false);
+  const [styleMenuMode, setStyleMenuMode] = useState<"polish" | "replace" | null>(
+    null
+  );
   const textRef = useRef<string>("");
   const receivedEventRef = useRef<boolean>(false);
   const actingRef = useRef<boolean>(false);
   const actingResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const collapseStyleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const freshPayloadRef = useRef<boolean>(false);
 
   const clearActingResetTimer = useCallback(() => {
@@ -53,6 +85,47 @@ export const SelectionPopoverApp: React.FC = () => {
       actingResetTimerRef.current = null;
     }
   }, []);
+
+  const clearStyleCollapseTimer = useCallback(() => {
+    if (collapseStyleTimerRef.current) {
+      clearTimeout(collapseStyleTimerRef.current);
+      collapseStyleTimerRef.current = null;
+    }
+  }, []);
+
+  const openStyleSubbar = useCallback(
+    (mode: "polish" | "replace") => {
+      clearStyleCollapseTimer();
+      setStyleMenuMode((prev) => {
+        if (prev !== mode) {
+          invoke("set_selection_popover_expanded", { expanded: true }).catch(
+            () => {}
+          );
+        }
+        return mode;
+      });
+    },
+    [clearStyleCollapseTimer]
+  );
+
+  const scheduleCloseStyleSubbar = useCallback(
+    (delayMs = 150) => {
+      clearStyleCollapseTimer();
+      collapseStyleTimerRef.current = setTimeout(() => {
+        setStyleMenuMode(null);
+        invoke("set_selection_popover_expanded", { expanded: false }).catch(
+          () => {}
+        );
+      }, delayMs);
+    },
+    [clearStyleCollapseTimer]
+  );
+
+  const closeStyleSubbarImmediate = useCallback(() => {
+    clearStyleCollapseTimer();
+    setStyleMenuMode(null);
+    invoke("set_selection_popover_expanded", { expanded: false }).catch(() => {});
+  }, [clearStyleCollapseTimer]);
 
   const armActingGuard = useCallback(() => {
     actingRef.current = true;
@@ -72,8 +145,9 @@ export const SelectionPopoverApp: React.FC = () => {
   useEffect(() => {
     return () => {
       clearActingResetTimer();
+      clearStyleCollapseTimer();
     };
-  }, [clearActingResetTimer]);
+  }, [clearActingResetTimer, clearStyleCollapseTimer]);
 
   useEffect(() => {
     syncOverlayThemeFromSettings();
@@ -90,7 +164,6 @@ export const SelectionPopoverApp: React.FC = () => {
   useEffect(() => {
     let active = true;
 
-    // 1. Pull pending selection text on mount so first show never misses an event
     invoke<string | null>("get_pending_selection_text")
       .then((initial) => {
         if (active && initial && !receivedEventRef.current) {
@@ -98,12 +171,12 @@ export const SelectionPopoverApp: React.FC = () => {
           actingRef.current = false;
           freshPayloadRef.current = true;
           setHiddenOptimistic(false);
+          setStyleMenuMode(null);
           updateSelectedText(initial);
         }
       })
       .catch(() => {});
 
-    // 2. Listen to live selection-popover-data events
     const unlistenPromise = listen<SelectionPopoverPayload | string>(
       "selection-popover-data",
       (event) => {
@@ -114,9 +187,11 @@ export const SelectionPopoverApp: React.FC = () => {
               ? event.payload.text
               : "";
         clearActingResetTimer();
+        clearStyleCollapseTimer();
         actingRef.current = false;
         freshPayloadRef.current = true;
         setHiddenOptimistic(false);
+        setStyleMenuMode(null);
         if (incoming) {
           receivedEventRef.current = true;
           updateSelectedText(incoming);
@@ -150,7 +225,7 @@ export const SelectionPopoverApp: React.FC = () => {
       window.removeEventListener("mousemove", onMouseMove);
       unlistenPromise.then((un) => un());
     };
-  }, [clearActingResetTimer, updateSelectedText]);
+  }, [clearActingResetTimer, clearStyleCollapseTimer, updateSelectedText]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -158,6 +233,7 @@ export const SelectionPopoverApp: React.FC = () => {
         e.preventDefault();
         freshPayloadRef.current = false;
         setHiddenOptimistic(true);
+        setStyleMenuMode(null);
         invoke("hide_selection_popover").catch(() => {});
       }
     };
@@ -180,31 +256,35 @@ export const SelectionPopoverApp: React.FC = () => {
   }, [text, updateSelectedText]);
 
   const handleAction = useCallback(
-    async (action: SelectionActionType) => {
+    async (action: string) => {
       if (actingRef.current) return;
       armActingGuard();
+      clearStyleCollapseTimer();
       freshPayloadRef.current = false;
       setHiddenOptimistic(true);
+      setStyleMenuMode(null);
 
-      const targetText = (await resolveCurrentText()).trim();
-      if (!targetText) {
+      const rawTargetText = await resolveCurrentText();
+      if (!rawTargetText.trim()) {
         await invoke("hide_selection_popover").catch(() => {});
         return;
       }
       invoke("hide_selection_popover").catch(() => {});
       await invoke("trigger_selection_action", {
-        text: targetText,
+        text: rawTargetText,
         action,
       }).catch(() => {});
     },
-    [armActingGuard, resolveCurrentText]
+    [armActingGuard, clearStyleCollapseTimer, resolveCurrentText]
   );
 
   const handleCopy = useCallback(async () => {
     if (actingRef.current) return;
     armActingGuard();
+    clearStyleCollapseTimer();
     freshPayloadRef.current = false;
     setHiddenOptimistic(true);
+    setStyleMenuMode(null);
 
     const targetText = await resolveCurrentText();
     if (targetText) {
@@ -232,15 +312,21 @@ export const SelectionPopoverApp: React.FC = () => {
       setCopied(true);
     }
     await invoke("hide_selection_popover").catch(() => {});
-  }, [armActingGuard, resolveCurrentText]);
+  }, [armActingGuard, clearStyleCollapseTimer, resolveCurrentText]);
 
   return (
     <div
       className="selection-popover-stage"
+      onMouseLeave={() => {
+        if (styleMenuMode) {
+          scheduleCloseStyleSubbar(180);
+        }
+      }}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) {
           freshPayloadRef.current = false;
           setHiddenOptimistic(true);
+          setStyleMenuMode(null);
           invoke("hide_selection_popover").catch(() => {});
         }
       }}
@@ -248,46 +334,99 @@ export const SelectionPopoverApp: React.FC = () => {
         e.preventDefault();
         freshPayloadRef.current = false;
         setHiddenOptimistic(true);
+        setStyleMenuMode(null);
         invoke("hide_selection_popover").catch(() => {});
       }}
     >
       <div
-        className="selection-popover-pill"
+        className="selection-popover-stack"
         style={hiddenOptimistic ? { opacity: 0, pointerEvents: "none" } : undefined}
         onMouseDown={(e) => e.preventDefault()}
       >
-        {ACTION_ITEMS.map((item) => (
+        <div className="selection-popover-pill">
+          {ACTION_ITEMS.map((item) => {
+            const isStyleActive = styleMenuMode === item.action;
+            return (
+              <button
+                key={item.action}
+                type="button"
+                className={`sel-action-btn ${item.action === "ask" ? "ask" : ""} ${
+                  isStyleActive ? "style-open" : ""
+                }`}
+                title={item.title}
+                onMouseEnter={() => {
+                  if (item.action === "polish" || item.action === "replace") {
+                    openStyleSubbar(item.action);
+                  } else if (styleMenuMode) {
+                    closeStyleSubbarImmediate();
+                  }
+                }}
+                onClick={() => handleAction(item.action)}
+              >
+                <span className="sel-action-emoji" aria-hidden="true">
+                  {item.emoji}
+                </span>
+                <span>{item.label}</span>
+                {item.hasStyles && (
+                  <ChevronDown
+                    size={9.5}
+                    style={{ opacity: 0.68, marginLeft: -1 }}
+                  />
+                )}
+              </button>
+            );
+          })}
+
+          <div className="sel-divider" />
+
           <button
-            key={item.action}
             type="button"
-            className={`sel-action-btn ${item.action === "ask" ? "ask" : ""}`}
-            title={item.title}
-            onClick={() => handleAction(item.action)}
+            className="sel-action-btn"
+            title="复制选中文本"
+            onMouseEnter={() => {
+              if (styleMenuMode) closeStyleSubbarImmediate();
+            }}
+            onClick={handleCopy}
           >
-            <span className="sel-action-emoji" aria-hidden="true">
-              {item.emoji}
-            </span>
-            <span>{item.label}</span>
+            {copied ? (
+              <Check size={12.5} />
+            ) : (
+              <span className="sel-action-emoji" aria-hidden="true">
+                📋
+              </span>
+            )}
+            <span>复制</span>
           </button>
-        ))}
+        </div>
 
-        <div className="sel-divider" />
-
-        <button
-          type="button"
-          className="sel-action-btn"
-          title="复制选中文本"
-          onClick={handleCopy}
-        >
-          {copied ? (
-            <Check size={12.5} />
-          ) : (
-            <span className="sel-action-emoji" aria-hidden="true">
-              📋
+        {styleMenuMode && (
+          <div
+            className="selection-style-subbar"
+            onMouseEnter={clearStyleCollapseTimer}
+          >
+            <span className="sel-style-mode-tag">
+              {styleMenuMode === "replace" ? "⇄ 替换风格" : "✨ 润色风格"}
             </span>
-          )}
-          <span>复制</span>
-        </button>
+            {POLISH_STYLE_PRESETS.map((preset) => (
+              <button
+                key={preset.id}
+                type="button"
+                className="sel-style-chip"
+                title={preset.title}
+                onClick={() =>
+                  handleAction(
+                    preset.id === "standard"
+                      ? styleMenuMode
+                      : `${styleMenuMode}:${preset.id}`
+                  )
+                }
+              >
+                <span aria-hidden="true">{preset.emoji}</span>
+                <span>{preset.shortLabel}</span>
+              </button>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );

@@ -6,7 +6,9 @@ import {
   ChatMessage,
   ChatSession,
   CompanionSettings,
+  CompletionToastData,
   ContextMenuPosition,
+  ContextSnippet,
   ExpandDirection,
   ExpandHorizontal,
   GeminiAuthState,
@@ -22,6 +24,10 @@ import {
   ThinkingLevelOption,
   WebWorkspaceItem,
 } from "../types";
+import {
+  buildDisplayQuoteFromSnippets,
+  summarizeMarkdownPreview,
+} from "../utils/contextFormatter";
 import {
   loadSessionsFromIdb,
   markSessionDirty,
@@ -85,6 +91,8 @@ export const DEFAULT_SETTINGS: CompanionSettings = {
   collapseOnBlur: false,
   autoStart: false,
   selectionPopoverEnabled: true,
+  contextAwareSelection: true,
+  completionToastEnabled: true,
   wideMode: false,
   customPanelSize: null,
   promptTemplates: DEFAULT_PROMPT_TEMPLATES,
@@ -104,6 +112,14 @@ function loadSettings(): CompanionSettings {
       selectionPopoverEnabled:
         typeof parsed.selectionPopoverEnabled === "boolean"
           ? parsed.selectionPopoverEnabled
+          : true,
+      contextAwareSelection:
+        typeof parsed.contextAwareSelection === "boolean"
+          ? parsed.contextAwareSelection
+          : true,
+      completionToastEnabled:
+        typeof parsed.completionToastEnabled === "boolean"
+          ? parsed.completionToastEnabled
           : true,
       wideMode: typeof parsed.wideMode === "boolean" ? parsed.wideMode : false,
       promptTemplates:
@@ -184,12 +200,17 @@ export interface CompanionState {
   inputText: string;
   inputSource: InputSourceKind;
   quotedText: string | null;
+  contextSnippets: ContextSnippet[];
+  lastSourceHwnd: number | null;
+  lastSourceTitle: string | null;
+  lastSourceRawSelection: string | null;
   attachedImages: string[];
   attachedFiles: AttachedFileItem[];
   selectedModelBadge: string;
   availableModels: GeminiModelOption[];
   thinkingLevels: ThinkingLevelOption[];
   selectedThinkingLevel: string;
+  isTemporaryChat: boolean;
 
   // Web Sidebar History, Notebooks & Gems
   webChats: WebWorkspaceItem[];
@@ -203,6 +224,7 @@ export interface CompanionState {
   isGenerating: boolean;
   activeRequestId: string | null;
   hasUnreadCompletion: boolean;
+  completionToast: CompletionToastData | null;
   isSpeaking: boolean;
   speakingMsgId: string | null;
 
@@ -238,6 +260,19 @@ export interface CompanionState {
 
   setInputText: (text: string, source?: InputSourceKind) => void;
   setQuotedText: (quote: string | null) => void;
+  addContextSnippet: (
+    snippet: Omit<ContextSnippet, "id"> & { id?: string },
+    mode?: "append" | "replace"
+  ) => void;
+  removeContextSnippet: (id: string) => void;
+  clearContextSnippets: () => void;
+  setLastSourceTarget: (
+    hwnd: number | null,
+    title?: string | null,
+    rawSelection?: string | null
+  ) => void;
+  setTemporaryChatLocal: (enabled: boolean) => void;
+  dismissCompletionToast: () => void;
   addAttachedImage: (dataUrl: string) => void;
   removeAttachedImage: (index: number) => void;
   addAttachedFile: (file: AttachedFileItem) => void;
@@ -328,12 +363,17 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
   inputText: "",
   inputSource: "manual",
   quotedText: null,
+  contextSnippets: [],
+  lastSourceHwnd: null,
+  lastSourceTitle: null,
+  lastSourceRawSelection: null,
   attachedImages: [],
   attachedFiles: [],
   selectedModelBadge: "Gemini",
   availableModels: DEFAULT_MODELS,
   thinkingLevels: DEFAULT_THINKING_LEVELS,
   selectedThinkingLevel: "",
+  isTemporaryChat: false,
 
   webChats: [],
   webNotebooks: [],
@@ -345,6 +385,7 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
   isGenerating: false,
   activeRequestId: null,
   hasUnreadCompletion: false,
+  completionToast: null,
   isSpeaking: false,
   speakingMsgId: null,
 
@@ -354,6 +395,7 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
     hasGuestComposer: false,
     currentModel: "",
     isNotebookMode: false,
+    isTemporaryChat: false,
     url: "",
   },
   loginWindowVisible: false,
@@ -425,6 +467,8 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
       contextMenuPos: null,
       lightbox: expanded ? s.lightbox : null,
       hasUnreadCompletion: expanded ? false : s.hasUnreadCompletion,
+      completionToast:
+        expanded && s.activeDrawer === "chat" ? null : s.completionToast,
       focusComposerTick: expanded ? s.focusComposerTick + 1 : s.focusComposerTick,
     })),
 
@@ -450,13 +494,14 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
     })),
 
   setActiveDrawer: (drawer) =>
-    set({
+    set((s) => ({
       activeDrawer: drawer,
       modelMenuOpen: false,
       slashMenuOpen: false,
       contextMenuOpen: false,
       contextMenuPos: null,
-    }),
+      completionToast: drawer === "chat" ? null : s.completionToast,
+    })),
 
   setModelMenuOpen: (modelMenuOpen) =>
     set({
@@ -500,7 +545,106 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
       ),
     })),
 
-  setQuotedText: (quotedText) => set({ quotedText }),
+  setQuotedText: (quotedText) =>
+    set((s) => {
+      if (!quotedText || !quotedText.trim()) {
+        return { quotedText: null, contextSnippets: [] };
+      }
+      const trimmed = quotedText.trim();
+      const nextSnippets: ContextSnippet[] =
+        s.contextSnippets.length === 1 && s.contextSnippets[0].text.trim() === trimmed
+          ? s.contextSnippets
+          : [
+              {
+                id: `snip_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                text: trimmed,
+                kind: "selection",
+              },
+            ];
+      return {
+        quotedText: trimmed,
+        contextSnippets: nextSnippets,
+      };
+    }),
+
+  addContextSnippet: (rawSnippet, mode = "append") =>
+    set((s) => {
+      const rawUntrimmed = rawSnippet.text || "";
+      if (!rawUntrimmed.trim()) return {};
+      const entry: ContextSnippet = {
+        ...rawSnippet,
+        id:
+          rawSnippet.id ||
+          `snip_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        text: rawUntrimmed,
+        kind: rawSnippet.kind || "selection",
+      };
+
+      let nextList: ContextSnippet[];
+      if (mode === "replace") {
+        nextList = [entry];
+      } else {
+        const filtered = s.contextSnippets.filter(
+          (x) =>
+            !(
+              x.kind === entry.kind &&
+              x.text.trim() === entry.text.trim() &&
+              (x.sourceTitle || "") === (entry.sourceTitle || "")
+            )
+        );
+        nextList = [...filtered, entry].slice(-8);
+      }
+
+      const hasValidHwnd = Boolean(entry.sourceHwnd && entry.sourceHwnd !== 0);
+      const nextHwnd = hasValidHwnd ? entry.sourceHwnd! : s.lastSourceHwnd;
+      const nextTitle = hasValidHwnd
+        ? entry.sourceTitle || s.lastSourceTitle
+        : s.lastSourceTitle;
+      const nextRawSel =
+        hasValidHwnd && entry.kind !== "window"
+          ? rawUntrimmed
+          : s.lastSourceRawSelection;
+
+      return {
+        contextSnippets: nextList,
+        quotedText: buildDisplayQuoteFromSnippets(nextList) || null,
+        lastSourceHwnd: nextHwnd,
+        lastSourceTitle: nextTitle,
+        lastSourceRawSelection: nextRawSel,
+      };
+    }),
+
+  removeContextSnippet: (id) =>
+    set((s) => {
+      const nextList = s.contextSnippets.filter((x) => x.id !== id);
+      return {
+        contextSnippets: nextList,
+        quotedText: buildDisplayQuoteFromSnippets(nextList) || null,
+      };
+    }),
+
+  clearContextSnippets: () =>
+    set({
+      contextSnippets: [],
+      quotedText: null,
+    }),
+
+  setLastSourceTarget: (hwnd, title, rawSelection) =>
+    set((s) => ({
+      lastSourceHwnd: hwnd && hwnd !== 0 ? hwnd : null,
+      lastSourceTitle:
+        hwnd && hwnd !== 0 ? title ?? s.lastSourceTitle : null,
+      lastSourceRawSelection:
+        hwnd && hwnd !== 0
+          ? rawSelection !== undefined
+            ? rawSelection
+            : s.lastSourceRawSelection
+          : null,
+    })),
+
+  setTemporaryChatLocal: (isTemporaryChat) => set({ isTemporaryChat }),
+
+  dismissCompletionToast: () => set({ completionToast: null }),
 
   addAttachedImage: (dataUrl) =>
     set((s) => ({
@@ -657,6 +801,7 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
       return {
         authState,
         selectedModelBadge: nextBadge,
+        isTemporaryChat: Boolean(authState.isTemporaryChat),
       };
     }),
 
@@ -722,6 +867,8 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
         inputText: clearComposer ? "" : s.inputText,
         inputSource: clearComposer ? "manual" : s.inputSource,
         quotedText: clearComposer ? null : s.quotedText,
+        contextSnippets: clearComposer ? [] : s.contextSnippets,
+        completionToast: null,
         attachedImages: clearComposer ? [] : s.attachedImages,
         attachedFiles: clearComposer ? [] : s.attachedFiles,
       };
@@ -796,11 +943,35 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
       scheduleSaveSessionsToIdb(updated, { immediate: true, dirtyIds });
 
       const isActiveReq = !s.activeRequestId || s.activeRequestId === requestId;
+      let nextToast = s.completionToast;
+      if (
+        isActiveReq &&
+        !patch.errorMsg &&
+        s.settings.completionToastEnabled !== false &&
+        (!s.isExpanded || s.activeDrawer !== "chat")
+      ) {
+        const finishedContent =
+          patch.markdown ||
+          updated
+            .flatMap((sess) => sess.messages)
+            .find((m) => m.id === targetId)?.content ||
+          "";
+        if (finishedContent.trim()) {
+          nextToast = {
+            id: requestId,
+            preview: summarizeMarkdownPreview(finishedContent, 88),
+            fullContent: finishedContent,
+            model: patch.model || s.selectedModelBadge || "Gemini",
+            createdAt: Date.now(),
+          };
+        }
+      }
       return {
         sessions: updated,
         isGenerating: isActiveReq ? false : s.isGenerating,
         activeRequestId: isActiveReq ? null : s.activeRequestId,
         hasUnreadCompletion: isActiveReq ? !s.isExpanded : s.hasUnreadCompletion,
+        completionToast: nextToast,
       };
     }),
 
@@ -883,6 +1054,15 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
           s.settings.promptTemplates
         ),
         quotedText: targetMsg.quotedText || null,
+        contextSnippets: targetMsg.quotedText
+          ? [
+              {
+                id: `snip_${Date.now()}`,
+                text: targetMsg.quotedText,
+                kind: "selection",
+              },
+            ]
+          : [],
         attachedImages: targetMsg.images ? [...targetMsg.images] : [],
         attachedFiles: restoredFiles,
         focusComposerTick: s.focusComposerTick + 1,
@@ -963,6 +1143,7 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
         activeGemTitle: null,
         activeDrawer: "none",
         quotedText: null,
+        contextSnippets: [],
         focusComposerTick: s.focusComposerTick + 1,
       };
     }),

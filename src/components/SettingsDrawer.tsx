@@ -28,7 +28,7 @@ import { HotkeyBindReport, HotkeySlotStatus, PromptTemplate, ThemeMode } from ".
 
 type HotkeySlotKey = "toggle" | "capture" | "selection";
 
-const CURRENT_APP_VERSION = "0.2.3";
+const CURRENT_APP_VERSION = "0.3.0";
 const GITHUB_REPO_URL = "https://github.com/Yiluo2333/Gemini-Companion";
 const GITHUB_RELEASES_URL = "https://github.com/Yiluo2333/Gemini-Companion/releases";
 const GITHUB_LATEST_API_URL =
@@ -796,6 +796,38 @@ export const SettingsDrawer: React.FC = () => {
               type="checkbox"
               checked={settings.selectionPopoverEnabled}
               onChange={(e) => handleSelectionPopoverChange(e.target.checked)}
+            />
+          </label>
+
+          <label className="setting-row" style={{ cursor: "pointer" }}>
+            <div className="setting-label">
+              <span>划词自动关联前后文语境</span>
+              <span className="setting-sub">
+                取词时通过 UIA 游标克隆与局部离线 OCR 自动附带所在段落上下文，消除短词歧义并支持精准原位替换
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.contextAwareSelection !== false}
+              onChange={(e) =>
+                updateSettings({ contextAwareSelection: e.target.checked })
+              }
+            />
+          </label>
+
+          <label className="setting-row" style={{ cursor: "pointer" }}>
+            <div className="setting-label">
+              <span>长任务后台完成轻气泡提醒</span>
+              <span className="setting-sub">
+                收起为悬浮球或未展开对话抽屉时，回复生成结束自动滑出 5 秒摘要预览气泡
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={settings.completionToastEnabled !== false}
+              onChange={(e) =>
+                updateSettings({ completionToastEnabled: e.target.checked })
+              }
             />
           </label>
         </div>

@@ -348,12 +348,20 @@
   width: 100%;
   height: 100%;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: center;
   background: transparent;
   overflow: hidden;
-  padding: 2px 3px;
+  padding: 4px 3px 2px;
   user-select: none;
+}
+
+.selection-popover-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
 }
 
 .selection-popover-pill {
@@ -374,18 +382,18 @@
 
 .sel-action-btn {
   height: 28px;
-  padding: 0 5.5px;
+  padding: 0 4.5px;
   border-radius: 999px;
   border: none;
   background: transparent;
   color: var(--ov-text-primary);
-  font-size: 11.5px;
+  font-size: 11px;
   line-height: 1;
   font-weight: 500;
   font-family: inherit;
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 2.5px;
   cursor: pointer;
   white-space: nowrap;
   flex-shrink: 0;
@@ -406,6 +414,68 @@
 }
 
 .sel-action-btn.ask:hover {
+  background: var(--ov-primary-container);
+  color: var(--ov-on-primary-container);
+}
+
+.sel-action-btn.style-open {
+  background: var(--ov-primary-container);
+  color: var(--ov-on-primary-container);
+}
+
+.selection-style-subbar {
+  box-sizing: border-box;
+  height: 32px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--ov-bg-surface);
+  border: 1px solid var(--ov-outline);
+  box-shadow: var(--ov-pill-shadow);
+  backdrop-filter: blur(14px);
+  display: inline-flex;
+  align-items: center;
+  gap: 2.5px;
+  animation: subbarPopIn 0.12s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+@keyframes subbarPopIn {
+  from {
+    opacity: 0;
+    transform: translateY(-3px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.sel-style-mode-tag {
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--ov-primary);
+  padding: 0 4px 0 2px;
+  white-space: nowrap;
+}
+
+.sel-style-chip {
+  height: 23px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: var(--ov-text-primary);
+  font-size: 10.5px;
+  font-weight: 500;
+  font-family: inherit;
+  display: inline-flex;
+  align-items: center;
+  gap: 2.5px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.sel-style-chip:hover {
   background: var(--ov-primary-container);
   color: var(--ov-on-primary-container);
 }

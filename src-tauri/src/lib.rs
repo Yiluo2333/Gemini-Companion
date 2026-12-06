@@ -7,8 +7,9 @@ mod windows;
 use capture::CapturedScreenData;
 use clipboard::{
     copy_image_data_url_to_clipboard_internal, copy_plain_text_to_clipboard_internal,
-    grab_selected_screen_text, inspect_clipboard_image, read_clipboard_image_data_url,
-    read_clipboard_text, save_image_data_url_dialog, save_text_file_dialog, ClipboardImageStatus,
+    grab_selected_screen_rich, inspect_clipboard_image, paste_text_to_hwnd_preserving_clipboard,
+    read_clipboard_image_data_url, read_clipboard_text, save_image_data_url_dialog,
+    save_text_file_dialog, ClipboardImageStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
@@ -25,8 +26,8 @@ use windows::{
     apply_edge_dock_internal, begin_window_drag_internal, clear_capture_session,
     create_initial_windows, create_pin_window_internal, end_window_drag_internal,
     hide_selection_popover_internal, now_epoch_ms, prepare_star_expand_internal,
-    reveal_capture_window_internal, set_window_rect_atomic, show_selection_popover_internal,
-    sync_companion_window_bounds, touch_and_wake_gemini_web, trigger_region_screenshot,
+    resize_selection_popover_internal, reveal_capture_window_internal, set_window_rect_atomic,
+    show_selection_popover_internal, sync_companion_window_bounds, touch_and_wake_gemini_web, trigger_region_screenshot,
     update_anchor_from_expanded_drag, update_window_drag_internal, AppState, DragUpdateResult,
     LayoutSyncResult,
 };
@@ -44,6 +45,31 @@ struct ScreenshotResultPayload {
 struct SelectionActionTriggeredPayload {
     text: String,
     action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prefix_context: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suffix_context: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    surrounding_context: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_process: Option<String>,
+    #[serde(default)]
+    source_hwnd: isize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ActiveWindowCapturePayload {
+    hwnd: isize,
+    title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    process_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    visible_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    screenshot_data_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -512,21 +538,167 @@ fn get_pending_selection_text(app: AppHandle) -> Result<Option<String>, String> 
 }
 
 #[tauri::command]
+fn get_pending_rich_selection(
+    app: AppHandle,
+) -> Result<Option<crate::uia::RichSelectionData>, String> {
+    let state = app.state::<AppState>();
+    let guard = state
+        .pending_rich_selection
+        .lock()
+        .map_err(|_| "Rich selection lock poisoned".to_string())?;
+    Ok(guard.clone())
+}
+
+#[tauri::command]
+async fn trigger_selection_capture(
+    app: AppHandle,
+) -> Result<Option<crate::uia::RichSelectionData>, String> {
+    let h = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let grabbed = grab_selected_screen_rich(&h)?;
+        if grabbed.text.trim().is_empty() {
+            return None;
+        }
+        if let Some(st) = h.try_state::<AppState>() {
+            if let Ok(mut guard) = st.pending_selection_text.lock() {
+                *guard = Some(grabbed.text.clone());
+            }
+            if let Ok(mut rguard) = st.pending_rich_selection.lock() {
+                *rguard = Some(grabbed.clone());
+            }
+        }
+        let use_popover = h
+            .try_state::<AppState>()
+            .map(|st| st.selection_popover_enabled.load(Ordering::SeqCst))
+            .unwrap_or(true);
+        if use_popover {
+            let _ = show_selection_popover_internal(&h, grabbed.clone());
+        } else {
+            let _ = hide_selection_popover_internal(&h);
+            touch_and_wake_gemini_web(&h);
+            if let Some(comp) = prepare_and_reveal_companion_for_selection(&h) {
+                let _ = comp.emit("selection-grabbed", grabbed.clone());
+            }
+        }
+        Some(grabbed)
+    })
+    .await
+    .map_err(|e| format!("Selection capture worker error: {e}"))
+}
+
+#[tauri::command]
 fn trigger_selection_action(app: AppHandle, text: String, action: String) -> Result<(), String> {
     let _ = hide_selection_popover_internal(&app);
+    let state = app.state::<AppState>();
+    let rich_opt = state
+        .pending_rich_selection
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .filter(|r| r.text == text || r.text.trim() == text.trim());
+
+    let effective_text = rich_opt
+        .as_ref()
+        .map(|r| r.text.clone())
+        .unwrap_or_else(|| text.clone());
+
+    let (prefix_context, suffix_context, surrounding_context, source_title, source_process, source_hwnd) =
+        if let Some(r) = rich_opt.clone() {
+            (
+                r.prefix_context,
+                r.suffix_context,
+                r.surrounding_context,
+                r.source_title,
+                r.source_process,
+                r.source_hwnd,
+            )
+        } else {
+            (None, None, None, None, None, 0)
+        };
+
+    if action == "collect" {
+        if let Some(comp) = app.get_webview_window("companion") {
+            let snippet = rich_opt.unwrap_or_else(|| crate::uia::RichSelectionData {
+                text: effective_text,
+                prefix_context: None,
+                suffix_context: None,
+                surrounding_context: None,
+                source_title: None,
+                source_process: None,
+                source_hwnd: 0,
+            });
+            let _ = comp.emit("selection-snippet-collected", snippet);
+        }
+        return Ok(());
+    }
+
     touch_and_wake_gemini_web(&app);
     if let Some(comp) = prepare_and_reveal_companion_for_selection(&app) {
         let _ = comp.emit(
             "selection-action-triggered",
-            SelectionActionTriggeredPayload { text, action },
+            SelectionActionTriggeredPayload {
+                text: effective_text,
+                action,
+                prefix_context,
+                suffix_context,
+                surrounding_context,
+                source_title,
+                source_process,
+                source_hwnd,
+            },
         );
     }
     Ok(())
 }
 
 #[tauri::command]
+async fn replace_text_in_source_window(hwnd: isize, text: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        paste_text_to_hwnd_preserving_clipboard(hwnd, &text)
+    })
+    .await
+    .map_err(|e| format!("Paste worker join error: {e}"))?
+}
+
+#[tauri::command]
+async fn grab_active_window_context() -> Result<ActiveWindowCapturePayload, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let win_ctx = crate::uia::grab_top_external_window_context()
+            .ok_or_else(|| "未检测到可用的前台应用窗口".to_string())?;
+        let text_len = win_ctx
+            .visible_text
+            .as_ref()
+            .map(|s| s.chars().count())
+            .unwrap_or(0);
+        let screenshot_data_url = if text_len < 24 {
+            if let Some((rx, ry, rw, rh)) = win_ctx.rect {
+                crate::capture::capture_rect_png_data_url(rx, ry, rw, rh).ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        Ok(ActiveWindowCapturePayload {
+            hwnd: win_ctx.hwnd,
+            title: win_ctx.title,
+            process_name: win_ctx.process_name,
+            visible_text: win_ctx.visible_text,
+            screenshot_data_url,
+        })
+    })
+    .await
+    .map_err(|e| format!("Window context worker error: {e}"))?
+}
+
+#[tauri::command]
 fn hide_selection_popover(app: AppHandle) -> Result<(), String> {
     hide_selection_popover_internal(&app)
+}
+
+#[tauri::command]
+fn set_selection_popover_expanded(app: AppHandle, expanded: bool) -> Result<(), String> {
+    resize_selection_popover_internal(&app, expanded)
 }
 
 #[tauri::command]
@@ -778,6 +950,17 @@ fn gemini_new_chat(app: AppHandle) -> Result<(), String> {
     touch_and_wake_gemini_web(&app);
     if let Some(win) = app.get_webview_window("gemini-web") {
         let _ = win.eval("window.__GEMINI_COMPANION_BRIDGE__?.newChat();");
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn gemini_set_temporary_chat(app: AppHandle, enabled: bool) -> Result<(), String> {
+    touch_and_wake_gemini_web(&app);
+    if let Some(win) = app.get_webview_window("gemini-web") {
+        let flag = if enabled { "true" } else { "false" };
+        let js = format!("window.__GEMINI_COMPANION_BRIDGE__?.setTemporaryChat?.({flag});");
+        let _ = win.eval(&js);
     }
     Ok(())
 }
@@ -1198,10 +1381,10 @@ fn bind_shortcuts(
             if event.state == ShortcutState::Pressed {
                 let h = app_handle.clone();
                 std::thread::spawn(move || {
-                    let Some(grabbed) = grab_selected_screen_text(&h) else {
+                    let Some(grabbed) = grab_selected_screen_rich(&h) else {
                         return;
                     };
-                    if grabbed.trim().is_empty() {
+                    if grabbed.text.trim().is_empty() {
                         return;
                     }
 
@@ -1562,8 +1745,13 @@ pub fn run() {
             ocr_image_data_url,
             set_selection_popover_enabled,
             get_pending_selection_text,
+            get_pending_rich_selection,
+            trigger_selection_capture,
             trigger_selection_action,
+            replace_text_in_source_window,
+            grab_active_window_context,
             hide_selection_popover,
+            set_selection_popover_expanded,
             create_pin_window,
             get_pin_image,
             close_pin_window,
@@ -1575,6 +1763,7 @@ pub fn run() {
             gemini_send_prompt,
             gemini_stop_generation,
             gemini_new_chat,
+            gemini_set_temporary_chat,
             gemini_switch_model,
             gemini_set_thinking_level,
             gemini_discover_models,

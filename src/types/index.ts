@@ -146,6 +146,8 @@ export interface CompanionSettings {
   collapseOnBlur: boolean;
   autoStart: boolean;
   selectionPopoverEnabled: boolean;
+  contextAwareSelection: boolean;
+  completionToastEnabled: boolean;
   wideMode: boolean;
   customPanelSize?: CustomPanelSize | null;
   promptTemplates: PromptTemplate[];
@@ -174,6 +176,7 @@ export interface GeminiAuthState {
   hasGuestComposer: boolean;
   currentModel: string;
   isNotebookMode?: boolean;
+  isTemporaryChat?: boolean;
   url: string;
 }
 
@@ -194,8 +197,38 @@ export interface GeminiTtsStatePayload {
   speaking: boolean;
 }
 
-export interface SelectionActionPayload {
+export interface RichSelectionPayload {
   text: string;
+  prefixContext?: string;
+  suffixContext?: string;
+  surroundingContext?: string;
+  sourceTitle?: string;
+  sourceProcess?: string;
+  sourceHwnd?: number;
+}
+
+export interface ContextSnippet extends RichSelectionPayload {
+  id: string;
+  kind?: "selection" | "window";
+}
+
+export interface ActiveWindowCaptureResult {
+  hwnd: number;
+  title: string;
+  processName?: string;
+  visibleText?: string;
+  screenshotDataUrl?: string;
+}
+
+export interface CompletionToastData {
+  id: string;
+  preview: string;
+  fullContent: string;
+  model?: string;
+  createdAt: number;
+}
+
+export interface SelectionActionPayload extends RichSelectionPayload {
   action: string;
 }
 

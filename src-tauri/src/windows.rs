@@ -62,7 +62,9 @@ pub struct AppState {
     pub selection_popover_visible: AtomicBool,
     pub selection_popover_shown_ms: AtomicU64,
     pub selection_popover_fg_hwnd: AtomicIsize,
+    pub selection_popover_base_rect: Mutex<Option<(i32, i32, i32, i32, i32, i32)>>,
     pub pending_selection_text: Mutex<Option<String>>,
+    pub pending_rich_selection: Mutex<Option<crate::uia::RichSelectionData>>,
     pub pin_images: Mutex<HashMap<String, String>>,
     pub pin_counter: AtomicU64,
     pub pending_bridge_nav: Mutex<Option<(u64, String)>>,
@@ -106,7 +108,9 @@ impl Default for AppState {
             selection_popover_visible: AtomicBool::new(false),
             selection_popover_shown_ms: AtomicU64::new(0),
             selection_popover_fg_hwnd: AtomicIsize::new(0),
+            selection_popover_base_rect: Mutex::new(None),
             pending_selection_text: Mutex::new(None),
+            pending_rich_selection: Mutex::new(None),
             pin_images: Mutex::new(HashMap::new()),
             pin_counter: AtomicU64::new(0),
             pending_bridge_nav: Mutex::new(None),
@@ -137,12 +141,6 @@ pub struct DragUpdateResult {
     pub expand_direction: String,
     pub expand_horizontal: String,
     pub flipped: bool,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct SelectionPopoverDataPayload {
-    text: String,
 }
 
 #[cfg(windows)]
@@ -1756,7 +1754,7 @@ fn build_selection_popover_window(app: &AppHandle) -> tauri::Result<WebviewWindo
     )
     .title("Selection Actions")
     .position(-32000.0, -32000.0)
-    .inner_size(392.0, 48.0)
+    .inner_size(516.0, 48.0)
     .decorations(false)
     .transparent(true)
     .always_on_top(true)
@@ -1898,15 +1896,20 @@ fn spawn_selection_popover_dismiss_watcher(app: AppHandle) {
 }
 
 /// P1-1: Shows the non-activating selection action pill bar next to the cursor.
-pub fn show_selection_popover_internal(app: &AppHandle, text: String) -> Result<(), String> {
-    let trimmed = text.trim().to_string();
-    if trimmed.is_empty() {
+pub fn show_selection_popover_internal(
+    app: &AppHandle,
+    rich: crate::uia::RichSelectionData,
+) -> Result<(), String> {
+    if rich.text.trim().is_empty() {
         return Ok(());
     }
 
     let state = app.state::<AppState>();
     if let Ok(mut guard) = state.pending_selection_text.lock() {
-        *guard = Some(trimmed.clone());
+        *guard = Some(rich.text.clone());
+    }
+    if let Ok(mut rich_guard) = state.pending_rich_selection.lock() {
+        *rich_guard = Some(rich.clone());
     }
 
     let companion = app
@@ -1915,7 +1918,7 @@ pub fn show_selection_popover_internal(app: &AppHandle, text: String) -> Result<
     let (cx, cy) = get_cursor_physical_pos();
     let (wa_x, wa_y, wa_w, wa_h, scale) = monitor_work_area_for_point(&companion, cx, cy);
 
-    let pop_w = (392.0 * scale).round() as i32;
+    let pop_w = (516.0 * scale).round() as i32;
     let pop_h = (48.0 * scale).round() as i32;
     let offset_above = (14.0 * scale).round() as i32;
     let offset_below = (22.0 * scale).round() as i32;
@@ -1924,6 +1927,10 @@ pub fn show_selection_popover_internal(app: &AppHandle, text: String) -> Result<
     let mut pos_y = cy - pop_h - offset_above;
     if pos_y < wa_y + 8 {
         pos_y = (cy + offset_below).min((wa_y + wa_h - pop_h - 8).max(wa_y + 8));
+    }
+
+    if let Ok(mut rect_guard) = state.selection_popover_base_rect.lock() {
+        *rect_guard = Some((pos_x, pos_y, pop_w, pop_h, wa_y, wa_h));
     }
 
     let pop_win = if let Some(existing) = app.get_webview_window("selection-popover") {
@@ -1968,11 +1975,47 @@ pub fn show_selection_popover_internal(app: &AppHandle, text: String) -> Result<
         .selection_popover_visible
         .store(true, Ordering::SeqCst);
 
-    let _ = pop_win.emit(
-        "selection-popover-data",
-        SelectionPopoverDataPayload { text: trimmed },
-    );
+    let _ = pop_win.emit("selection-popover-data", &rich);
 
+    Ok(())
+}
+
+pub fn resize_selection_popover_internal(app: &AppHandle, expanded: bool) -> Result<(), String> {
+    let Some(state) = app.try_state::<AppState>() else {
+        return Ok(());
+    };
+    if !state.selection_popover_visible.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    let Some((pos_x, base_y, pop_w, base_h, wa_y, wa_h)) = state
+        .selection_popover_base_rect
+        .lock()
+        .ok()
+        .and_then(|g| *g)
+    else {
+        return Ok(());
+    };
+    let Some(pop_win) = app.get_webview_window("selection-popover") else {
+        return Ok(());
+    };
+
+    let target_h = if expanded {
+        ((base_h as f64) * (86.0 / 48.0)).round() as i32
+    } else {
+        base_h
+    };
+    let max_y = (wa_y + wa_h - target_h - 6).max(wa_y + 6);
+    let target_y = base_y.min(max_y);
+
+    set_window_rect_atomic(
+        &pop_win,
+        pos_x,
+        target_y,
+        pop_w.max(120) as u32,
+        target_h.max(36) as u32,
+        true,
+        false,
+    );
     Ok(())
 }
 
