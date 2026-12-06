@@ -706,9 +706,9 @@ summary:focus-visible,
 
 .model-pill-btn {
   flex: 0 1 auto;
-  max-width: 184px;
+  max-width: 212px;
   min-width: 0;
-  gap: 2.5px;
+  gap: 3px;
 }
 
 .model-pill-label {

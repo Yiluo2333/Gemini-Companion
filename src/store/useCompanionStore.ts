@@ -528,11 +528,20 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
 
   setModelsState: (models, activeBadge, thinkingLevels, activeThinkingLevel) =>
     set((s) => ({
-      availableModels: models.length > 0 ? models : s.availableModels,
+      availableModels:
+        models.length > 0
+          ? models.map((m) => ({ ...m, subtitle: "" }))
+          : s.availableModels,
       selectedModelBadge: activeBadge || s.selectedModelBadge,
-      thinkingLevels:
-        thinkingLevels && thinkingLevels.length > 0 ? thinkingLevels : s.thinkingLevels,
-      selectedThinkingLevel: activeThinkingLevel ?? s.selectedThinkingLevel,
+      thinkingLevels: Array.isArray(thinkingLevels)
+        ? thinkingLevels.map((t) => ({ ...t, subtitle: "" }))
+        : s.thinkingLevels,
+      selectedThinkingLevel:
+        activeThinkingLevel !== undefined
+          ? activeThinkingLevel
+          : Array.isArray(thinkingLevels) && thinkingLevels.length === 0
+          ? ""
+          : s.selectedThinkingLevel,
     })),
 
   setSelectedThinkingLevel: (selectedThinkingLevel) => set({ selectedThinkingLevel }),

@@ -204,62 +204,80 @@
   function extractPureModelName(parts, itemEl) {
     if (!parts || parts.length === 0) return "";
     const cleanedParts = parts
-      .map((p) => String(p || "").replace(/[🔒🔐]/g, "").replace(/\s+/g, " ").trim())
+      .map((p) =>
+        String(p || "")
+          .replace(/[🔒🔐]/g, "")
+          .replace(/\s*\((?:limit\s+resets|额度重置)[^)]*\)\s*$/i, "")
+          .replace(/\s+/g, " ")
+          .trim()
+      )
       .filter(Boolean);
     if (cleanedParts.length === 0) return "";
 
     const first = cleanedParts[0];
-    if (NON_MODEL_LABEL_RE.test(first)) {
+    if (NON_MODEL_LABEL_RE.test(first) && cleanedParts.length === 1) {
       return "";
     }
 
-    if (/^(auto|自动)$/i.test(first) || /^auto\b/i.test(first)) {
-      return "Auto";
-    }
+    const validLines = cleanedParts.filter((line) => !NON_MODEL_LABEL_RE.test(line));
+    if (validLines.length === 0) return "";
 
-    // Candidate lines that can carry the model title (line 0, or line 1 when line 0 is a "Gemini" prefix)
-    const candidateLines =
-      /^gemini$/i.test(first) && cleanedParts.length >= 2
-        ? [cleanedParts[1], first]
-        : [first];
-
-    // 1. Match known versioned Gemini model names (e.g. "4 Hydrogen", "4 Neon", "4 Carbon", "2.5 Flash", "2.5 Pro", "2.5 Flash-Lite")
+    // 1. Match known versioned Gemini model names across ALL lines (handles <gem-menu-item> where line 0 is description and line 1 is "4 Hydrogen")
     const verRe =
-      /\b(\d+(?:\.\d+)?\s+(?:Hydrogen|Neon|Carbon|Argon|Potassium|Flash(?:-Lite)?|Pro|Ultra|Nano|Thinking|Experimental)(?:\s+(?:Experimental|Preview|Thinking|Lite|\d+(?:-\d+)?))?)\b/i;
-    for (const line of candidateLines) {
-      if (NON_MODEL_LABEL_RE.test(line)) continue;
+      /\b(\d+(?:\.\d+)?\s+(?:Hydrogen|Neon|Carbon|Argon|Potassium|Helium|Lithium|Beryllium|Boron|Nitrogen|Oxygen|Fluorine|Sodium|Magnesium|Aluminum|Silicon|Phosphorus|Sulfur|Chlorine|Flash(?:-Lite)?|Pro|Ultra|Nano|Thinking|Experimental)(?:\s+(?:Experimental|Preview|Thinking|Lite|\d+(?:-\d+)?))?)\b/i;
+    for (const line of validLines) {
       const m = line.match(verRe);
       if (m) return m[1].trim();
     }
 
-    // 2. Match future versioned Gemini models on primary title lines (e.g. "4 Argon", "4 Potassium", "5 Nova")
-    for (const line of candidateLines) {
-      if (NON_MODEL_LABEL_RE.test(line)) continue;
-      if (/^\d+(?:\.\d+)?\s+[A-Z][A-Za-z0-9.-]{2,18}$/.test(line)) {
+    // 2. Match generic versioned Gemini models across ALL lines (e.g. "4 Argon", "5 Nova", "3.0 Pro")
+    for (const line of validLines) {
+      if (/^\d+(?:\.\d+)?\s+[A-Z][A-Za-z0-9.-]{1,18}$/.test(line)) {
         return line;
       }
     }
 
-    // 3. Match standalone model codenames or localized model labels on primary line
+    // 3. Match Auto / 自动 across lines
+    for (const line of validLines) {
+      if (/^(auto|自动)$/i.test(line)) {
+        return "Auto";
+      }
+    }
+    if (/^auto\b/i.test(validLines[0])) {
+      return "Auto";
+    }
+
+    // 4. Match standalone model codenames or localized model labels across lines
     const standaloneRe =
       /^(?:Gemini\s+)?(Hydrogen|Neon|Carbon|Argon|Potassium|Deep\s+Research|Flash(?:-Lite)?(?:\s+Thinking)?|Pro|Ultra|Thinking|Fast|快速|思考|进阶版|专业版)(?:\s+(?:Experimental|Preview|Lite))?$/i;
-    for (const line of candidateLines) {
+    for (const line of validLines) {
       const m = line.match(standaloneRe);
       if (m) {
         return line.replace(/^Gemini\s+/i, "").trim();
       }
     }
 
-    // 4. Explicit menuitemradio inside model menu (supports localized model names without scraping random buttons)
-    if (
-      itemEl &&
-      typeof itemEl.getAttribute === "function" &&
-      itemEl.getAttribute("role") === "menuitemradio" &&
-      first.length <= 28 &&
-      !/^(low|medium|high|minimal|低|中|高)$/i.test(first) &&
-      !NON_MODEL_LABEL_RE.test(first)
-    ) {
-      return first;
+    // 5. Fallback via data-test-id="bard-mode-option-..." or explicit menuitemradio/data-mode-id
+    if (itemEl && typeof itemEl.getAttribute === "function") {
+      const hasModeAttr =
+        itemEl.hasAttribute?.("data-mode-id") ||
+        /^bard-mode-option-/i.test(itemEl.getAttribute("data-test-id") || "") ||
+        itemEl.getAttribute("role") === "menuitemradio";
+      if (hasModeAttr) {
+        // When <gem-menu-item> puts description on line 0 and short title on line 1, prefer shorter title-like line
+        const candidate =
+          validLines.length >= 2 && validLines[1].length <= 24 && validLines[0].length > validLines[1].length
+            ? validLines[1]
+            : validLines[0];
+        if (
+          candidate &&
+          candidate.length <= 28 &&
+          !/^(low|medium|high|minimal|低|中|高)$/i.test(candidate) &&
+          !NON_MODEL_LABEL_RE.test(candidate)
+        ) {
+          return candidate;
+        }
+      }
     }
 
     return "";
@@ -615,13 +633,687 @@
     return true;
   }
 
-  // ---- Serialized Menu Overlay Lock + Model & Thinking Discovery / Switching ----
+  // ---- Direct Angular <bard-mode-switcher> Engine + Serialized DOM Fallback ----
   let overlayLockChain = Promise.resolve();
   let hasEmittedModelsOnce = false;
   function runWithOverlayLock(taskFn) {
     const next = overlayLockChain.then(taskFn, taskFn);
     overlayLockChain = next.catch(() => {});
     return next;
+  }
+
+  function extractLViewFromNgContext(ctx) {
+    if (!ctx) return null;
+    if (Array.isArray(ctx)) return ctx;
+    if (typeof ctx === "object" && Array.isArray(ctx.lView)) return ctx.lView;
+    return null;
+  }
+
+  function findBardModeSwitcherComponent() {
+    if (isNotebookHost || typeof document.querySelectorAll !== "function") return null;
+    const hosts = Array.from(document.querySelectorAll("bard-mode-switcher"));
+    if (hosts.length === 0) return null;
+    hosts.sort((a, b) => Number(isElementVisible(b)) - Number(isElementVisible(a)));
+
+    for (const hostEl of hosts) {
+      if (!hostEl) continue;
+      try {
+        if (window.ng && typeof window.ng.getComponent === "function") {
+          const direct = window.ng.getComponent(hostEl);
+          if (direct && typeof direct === "object" && direct.bardModeService) {
+            return direct;
+          }
+        }
+      } catch {
+        // ignore
+      }
+
+      const propNames = Object.getOwnPropertyNames(hostEl).filter(
+        (k) => k === "__ngContext__" || k.includes("ngContext")
+      );
+      if (!propNames.includes("__ngContext__") && "__ngContext__" in hostEl) {
+        propNames.unshift("__ngContext__");
+      }
+
+      let fallbackCandidate = null;
+      for (const prop of propNames) {
+        let lView = null;
+        try {
+          lView = extractLViewFromNgContext(hostEl[prop]);
+        } catch {
+          lView = null;
+        }
+        if (!lView) continue;
+        const limit = Math.min(lView.length, 90);
+        for (let i = 0; i < limit; i++) {
+          const slot = lView[i];
+          if (
+            !slot ||
+            typeof slot !== "object" ||
+            Array.isArray(slot) ||
+            (typeof Node !== "undefined" && slot instanceof Node)
+          ) {
+            continue;
+          }
+          if (slot.bardModeService && typeof slot.bardModeService === "object") {
+            if (typeof slot.startNewConversation === "function") {
+              return slot;
+            }
+            if (!fallbackCandidate) {
+              fallbackCandidate = slot;
+            }
+          }
+        }
+      }
+      if (fallbackCandidate) return fallbackCandidate;
+    }
+    return null;
+  }
+
+  function isAngularSignalGetter(obj, key) {
+    if (!obj || !Object.prototype.hasOwnProperty.call(obj, key)) return false;
+    let fn;
+    try {
+      fn = obj[key];
+    } catch {
+      return false;
+    }
+    if (typeof fn !== "function" || fn.length !== 0) return false;
+    if (fn.__ngSignal__ === true) return true;
+    try {
+      return Object.getOwnPropertySymbols(fn).length > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  function readObservableSync(obs) {
+    if (!obs || typeof obs !== "object" || typeof obs.subscribe !== "function") {
+      return { emitted: false, value: undefined };
+    }
+    let emitted = false;
+    let value;
+    let sub = null;
+    let syncDone = false;
+    try {
+      sub = obs.subscribe({
+        next(v) {
+          emitted = true;
+          value = v;
+          if (syncDone && sub && typeof sub.unsubscribe === "function") {
+            try {
+              sub.unsubscribe();
+            } catch {
+              // ignore
+            }
+          }
+        },
+        error() {},
+      });
+      syncDone = true;
+      if (sub && typeof sub.unsubscribe === "function") {
+        sub.unsubscribe();
+      }
+    } catch {
+      if (sub && typeof sub.unsubscribe === "function") {
+        try {
+          sub.unsubscribe();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    return { emitted, value };
+  }
+
+  function cleanAngularModelTitle(rawItem) {
+    if (!rawItem || typeof rawItem !== "object") return "";
+    const candidates = [rawItem.title, rawItem.Q5, rawItem.displayName]
+      .filter((v) => typeof v === "string")
+      .map((v) =>
+        v
+          .replace(/[🔒🔐]/g, "")
+          .replace(/\s*\((?:limit\s+resets|额度重置)[^)]*\)\s*$/i, "")
+          .replace(/\s+/g, " ")
+          .trim()
+      )
+      .filter(Boolean);
+    if (candidates.length === 0) return "";
+
+    for (const c of candidates) {
+      if (/^(auto|自动)$/i.test(c)) return "Auto";
+    }
+    for (const c of candidates) {
+      if (/^\d+(?:\.\d+)?\s+\S+/.test(c) && !NON_MODEL_LABEL_RE.test(c)) {
+        return c;
+      }
+    }
+    const primary = candidates[0];
+    if (NON_MODEL_LABEL_RE.test(primary)) return "";
+    return primary;
+  }
+
+  function findAngularSelectModeMethod(comp) {
+    if (!comp || typeof comp !== "object") return null;
+    let proto = Object.getPrototypeOf(comp);
+    while (proto && proto !== Object.prototype) {
+      for (const key of Object.getOwnPropertyNames(proto)) {
+        if (
+          key === "constructor" ||
+          key === "startNewConversation" ||
+          key === "togglePopover"
+        ) {
+          continue;
+        }
+        const desc = Object.getOwnPropertyDescriptor(proto, key);
+        if (!desc || typeof desc.value !== "function") continue;
+        let src = "";
+        try {
+          src = Function.prototype.toString.call(desc.value);
+        } catch {
+          continue;
+        }
+        if (
+          src.includes(".modeId") &&
+          !src.includes(".agentId") &&
+          !src.includes(".Nc.next") &&
+          (src.includes("startNewConversation") ||
+            src.includes("bardModeService") ||
+            src.includes(".mode"))
+        ) {
+          const lockMatch = /\bif\s*\(\s*[a-zA-Z_$][\w$]*\.([a-zA-Z_$][\w$]*)\s*\)/.exec(src);
+          const lockedProp =
+            lockMatch &&
+            lockMatch[1] !== "disabled" &&
+            lockMatch[1] !== "modeId" &&
+            lockMatch[1] !== "mode"
+              ? lockMatch[1]
+              : "jBa";
+          return { fn: desc.value, lockedProp };
+        }
+      }
+      proto = Object.getPrototypeOf(proto);
+    }
+    return null;
+  }
+
+  function findAngularSelectThinkingMethod(comp) {
+    if (!comp || typeof comp !== "object") return null;
+    let proto = Object.getPrototypeOf(comp);
+    while (proto && proto !== Object.prototype) {
+      for (const key of Object.getOwnPropertyNames(proto)) {
+        if (key === "constructor") continue;
+        const desc = Object.getOwnPropertyDescriptor(proto, key);
+        if (!desc || typeof desc.value !== "function") continue;
+        let src = "";
+        try {
+          src = Function.prototype.toString.call(desc.value);
+        } catch {
+          continue;
+        }
+        if (
+          src.includes("thinkingLevel") &&
+          src.includes("routingVariantId") &&
+          src.includes("bardModeService")
+        ) {
+          return desc.value;
+        }
+      }
+      proto = Object.getPrototypeOf(proto);
+    }
+    if (comp.Zk && typeof comp.Zk === "object") {
+      for (const k of Object.keys(comp.Zk)) {
+        const fn = comp.Zk[k];
+        if (typeof fn === "function" && fn.length === 2) {
+          return fn;
+        }
+      }
+    }
+    return null;
+  }
+
+  function triggerAngularChangeDetection(comp) {
+    if (!comp || typeof comp !== "object") return;
+    try {
+      if (window.ng && typeof window.ng.applyChanges === "function") {
+        window.ng.applyChanges(comp);
+        return;
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      for (const k of Object.getOwnPropertyNames(comp)) {
+        const v = comp[k];
+        if (
+          v &&
+          typeof v === "object" &&
+          typeof v.markForCheck === "function" &&
+          typeof v.detectChanges === "function"
+        ) {
+          v.markForCheck();
+          v.detectChanges();
+          break;
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  function readActiveModelBadgeFromAngular(comp) {
+    if (!comp || typeof comp !== "object") return "";
+    let activeObj = null;
+    let unlockedModes = null;
+    const stringSignals = [];
+
+    for (const key of Object.getOwnPropertyNames(comp)) {
+      if (!isAngularSignalGetter(comp, key)) continue;
+      let val;
+      try {
+        val = comp[key]();
+      } catch {
+        continue;
+      }
+      if (!val) continue;
+      if (
+        typeof val === "object" &&
+        !Array.isArray(val) &&
+        typeof val.id === "string" &&
+        typeof val.title === "string" &&
+        ("modeCategory" in val || "gx" in val)
+      ) {
+        activeObj = val;
+      } else if (
+        Array.isArray(val) &&
+        val.length > 0 &&
+        val.every(
+          (x) =>
+            x &&
+            typeof x === "object" &&
+            typeof x.id === "string" &&
+            typeof x.title === "string"
+        )
+      ) {
+        unlockedModes = val;
+      } else if (typeof val === "string" && val.length > 0 && val.length <= 64) {
+        stringSignals.push(val);
+      }
+    }
+
+    if (!activeObj && comp.bardModeService && typeof comp.bardModeService === "object") {
+      for (const k of Object.getOwnPropertyNames(comp.bardModeService)) {
+        const subVal = comp.bardModeService[k];
+        if (!subVal || typeof subVal !== "object" || typeof subVal.subscribe !== "function") {
+          continue;
+        }
+        const { emitted, value } = readObservableSync(subVal);
+        if (
+          emitted &&
+          value &&
+          typeof value === "object" &&
+          !Array.isArray(value) &&
+          typeof value.id === "string" &&
+          typeof value.title === "string"
+        ) {
+          activeObj = value;
+          break;
+        }
+      }
+    }
+
+    if (activeObj) {
+      if (unlockedModes) {
+        const matched = unlockedModes.find((m) => m.id === activeObj.id);
+        if (matched) {
+          const t = cleanAngularModelTitle(matched);
+          if (t) return t;
+        }
+      }
+      const directTitle = cleanAngularModelTitle(activeObj);
+      if (directTitle) return directTitle;
+    }
+
+    if (unlockedModes && stringSignals.length > 0) {
+      for (const s of stringSignals) {
+        const matched = unlockedModes.find((m) => m.id === s);
+        if (matched) {
+          const t = cleanAngularModelTitle(matched);
+          if (t) return t;
+        }
+      }
+    }
+
+    return "";
+  }
+
+  function extractModeItemsFromGroupedArray(arr) {
+    if (!Array.isArray(arr) || arr.length === 0) return [];
+    if (
+      arr.every(
+        (x) =>
+          x &&
+          typeof x === "object" &&
+          typeof x.modeId === "string" &&
+          typeof x.title === "string"
+      )
+    ) {
+      return arr;
+    }
+    const flattened = [];
+    for (const group of arr) {
+      if (!group || typeof group !== "object" || Array.isArray(group)) continue;
+      for (const v of Object.values(group)) {
+        if (
+          Array.isArray(v) &&
+          v.some(
+            (x) =>
+              x &&
+              typeof x === "object" &&
+              typeof x.modeId === "string" &&
+              typeof x.title === "string"
+          )
+        ) {
+          for (const item of v) {
+            if (item && typeof item.modeId === "string" && typeof item.title === "string") {
+              flattened.push(item);
+            }
+          }
+        }
+      }
+    }
+    return flattened;
+  }
+
+  function readAngularModeState(comp) {
+    if (!comp || typeof comp !== "object") return null;
+
+    let signalMenuItems = [];
+    let unlockedBaseModes = [];
+    let activeSignalMode = null;
+    let activeThinkingObj = null;
+    const thinkingArrays = [];
+    const stringSignals = [];
+
+    for (const key of Object.getOwnPropertyNames(comp)) {
+      if (!isAngularSignalGetter(comp, key)) continue;
+      let val;
+      try {
+        val = comp[key]();
+      } catch {
+        continue;
+      }
+      if (val == null) continue;
+
+      if (Array.isArray(val)) {
+        if (val.length === 0) continue;
+        const first = val[0];
+        if (!first || typeof first !== "object") continue;
+        if (
+          val.every(
+            (x) => x && typeof x.modeId === "string" && typeof x.title === "string"
+          )
+        ) {
+          if (val.length > signalMenuItems.length) {
+            signalMenuItems = val;
+          }
+        } else if (
+          val.every(
+            (x) =>
+              x &&
+              typeof x.id === "string" &&
+              typeof x.title === "string" &&
+              !("modeId" in x)
+          )
+        ) {
+          if (val.length > unlockedBaseModes.length) {
+            unlockedBaseModes = val;
+          }
+        } else if (
+          val.every((x) => x && "thinkingLevel" in x && typeof x.title === "string")
+        ) {
+          thinkingArrays.push(val);
+        }
+      } else if (typeof val === "object") {
+        if (
+          typeof val.id === "string" &&
+          typeof val.title === "string" &&
+          ("modeCategory" in val || "gx" in val)
+        ) {
+          activeSignalMode = val;
+        } else if ("thinkingLevel" in val && typeof val.title === "string") {
+          activeThinkingObj = val;
+        }
+      } else if (typeof val === "string" && val.length > 0 && val.length <= 64) {
+        stringSignals.push(val);
+      }
+    }
+
+    let activeBmsMode = null;
+    let bmsThinkingEnum = undefined;
+    let bmsRoutingVariantId = undefined;
+    if (comp.bardModeService && typeof comp.bardModeService === "object") {
+      for (const k of Object.getOwnPropertyNames(comp.bardModeService)) {
+        const subVal = comp.bardModeService[k];
+        if (!subVal || typeof subVal !== "object" || typeof subVal.subscribe !== "function") {
+          continue;
+        }
+        const { emitted, value } = readObservableSync(subVal);
+        if (!emitted || value == null) continue;
+        if (
+          typeof value === "object" &&
+          !Array.isArray(value) &&
+          typeof value.id === "string" &&
+          typeof value.title === "string"
+        ) {
+          activeBmsMode = value;
+        } else if (typeof value === "string" && value.startsWith("THINKING_LEVEL_")) {
+          bmsThinkingEnum = value;
+        }
+      }
+    }
+
+    let groupedMenuItems = signalMenuItems;
+    let activeObsModeItem = null;
+    if (groupedMenuItems.length === 0) {
+      for (const key of Object.getOwnPropertyNames(comp)) {
+        let propVal;
+        try {
+          propVal = comp[key];
+        } catch {
+          continue;
+        }
+        if (
+          !propVal ||
+          typeof propVal !== "object" ||
+          typeof propVal.subscribe !== "function"
+        ) {
+          continue;
+        }
+        const { emitted, value } = readObservableSync(propVal);
+        if (!emitted || !value) continue;
+        if (Array.isArray(value)) {
+          const extracted = extractModeItemsFromGroupedArray(value);
+          if (extracted.length > groupedMenuItems.length) {
+            groupedMenuItems = extracted;
+          }
+        } else if (
+          typeof value === "object" &&
+          typeof value.modeId === "string" &&
+          typeof value.title === "string"
+        ) {
+          activeObsModeItem = value;
+        }
+      }
+    }
+
+    const sourceItems =
+      groupedMenuItems.length > 0 ? groupedMenuItems : unlockedBaseModes;
+    if (sourceItems.length === 0) return null;
+
+    const selectModeMeta = findAngularSelectModeMethod(comp);
+    const lockedProp = selectModeMeta ? selectModeMeta.lockedProp : "jBa";
+    const unlockedIdSet = new Set(
+      unlockedBaseModes.map((m) => String(m.id || "").trim()).filter(Boolean)
+    );
+
+    const knownIds = new Set(
+      sourceItems.map((x) => String(x.modeId ?? x.id ?? "").trim()).filter(Boolean)
+    );
+
+    let activeModeId = "";
+    if (activeBmsMode && activeBmsMode.id && knownIds.has(String(activeBmsMode.id))) {
+      activeModeId = String(activeBmsMode.id);
+    } else if (
+      activeSignalMode &&
+      activeSignalMode.id &&
+      knownIds.has(String(activeSignalMode.id))
+    ) {
+      activeModeId = String(activeSignalMode.id);
+    } else if (
+      activeObsModeItem &&
+      activeObsModeItem.modeId &&
+      knownIds.has(String(activeObsModeItem.modeId))
+    ) {
+      activeModeId = String(activeObsModeItem.modeId);
+    } else {
+      for (const s of stringSignals) {
+        if (knownIds.has(s)) {
+          activeModeId = s;
+          break;
+        }
+      }
+    }
+    if (!activeModeId && (activeBmsMode?.id || activeSignalMode?.id)) {
+      activeModeId = String(activeBmsMode?.id || activeSignalMode?.id);
+    }
+
+    const models = [];
+    const byKey = new Map();
+    const isGroupedSource = groupedMenuItems.length > 0;
+
+    for (const raw of sourceItems) {
+      const cleanName = cleanAngularModelTitle(raw);
+      if (!cleanName) continue;
+      const rawModeId = String(raw.modeId ?? raw.id ?? "").trim();
+      const locked = isGroupedSource
+        ? Boolean(raw.disabled) ||
+          Boolean(lockedProp && raw[lockedProp]) ||
+          Boolean(raw.jBa) ||
+          Object.values(raw).some((v) => v === "lock") ||
+          (unlockedIdSet.size > 0 && rawModeId !== "" && !unlockedIdSet.has(rawModeId))
+        : Boolean(raw.disabled);
+      const selected = !locked && Boolean(activeModeId && rawModeId === activeModeId);
+
+      const entry = {
+        id: cleanName,
+        title: cleanName,
+        subtitle: "",
+        badge: cleanName,
+        locked,
+        selected,
+        _rawModeId: rawModeId,
+        _rawItem: raw,
+      };
+
+      const dedupKey = cleanName.toLowerCase();
+      if (byKey.has(dedupKey)) {
+        const prevIdx = byKey.get(dedupKey);
+        if (models[prevIdx].locked && !entry.locked) {
+          models[prevIdx] = entry;
+        }
+        continue;
+      }
+      byKey.set(dedupKey, models.length);
+      models.push(entry);
+    }
+
+    if (models.length === 0) return null;
+
+    if (!models.some((m) => m.selected)) {
+      const activeTitle = cleanAngularModelTitle(activeBmsMode || activeSignalMode);
+      if (activeTitle) {
+        const matchByTitle = models.find(
+          (m) => !m.locked && m.badge.toLowerCase() === activeTitle.toLowerCase()
+        );
+        if (matchByTitle) matchByTitle.selected = true;
+      }
+    }
+
+    const selectedModel = models.find((m) => m.selected && !m.locked);
+    const activeBadge = selectedModel
+      ? selectedModel.badge
+      : cleanAngularModelTitle(activeBmsMode || activeSignalMode) || "";
+
+    // Resolve selectable Thinking Levels for the active model (only when >= 2 options exist)
+    let chosenThinkingRaw = [];
+    const multiThinkingArrays = thinkingArrays.filter((arr) => arr.length >= 2);
+    if (multiThinkingArrays.length > 0) {
+      chosenThinkingRaw = multiThinkingArrays[multiThinkingArrays.length - 1];
+    } else if (selectedModel && Array.isArray(selectedModel._rawItem?.gx) && selectedModel._rawItem.gx.length >= 2) {
+      chosenThinkingRaw = selectedModel._rawItem.gx;
+    }
+
+    const thinkingLevels = [];
+    const seenThinking = new Set();
+    for (const rawT of chosenThinkingRaw) {
+      if (!rawT || Boolean(rawT.disabled)) continue;
+      const tTitle = String(rawT.title || "").trim();
+      if (!tTitle) continue;
+      const tKey = tTitle.toLowerCase();
+      if (seenThinking.has(tKey)) continue;
+      seenThinking.add(tKey);
+
+      let isSelected = false;
+      if (activeThinkingObj) {
+        const sameLevel = rawT.thinkingLevel === activeThinkingObj.thinkingLevel;
+        const sameVariant =
+          !activeThinkingObj.routingVariantId ||
+          !rawT.routingVariantId ||
+          rawT.routingVariantId === activeThinkingObj.routingVariantId;
+        isSelected = sameLevel && sameVariant;
+      } else if (bmsThinkingEnum !== undefined) {
+        isSelected =
+          rawT.thinkingLevel === bmsThinkingEnum &&
+          (!bmsRoutingVariantId || rawT.routingVariantId === bmsRoutingVariantId);
+      }
+
+      thinkingLevels.push({
+        id: tTitle,
+        title: tTitle,
+        subtitle: "",
+        selected: isSelected,
+        _rawThinking: rawT,
+      });
+    }
+
+    if (thinkingLevels.length < 2) {
+      thinkingLevels.length = 0;
+    } else if (!thinkingLevels.some((t) => t.selected) && activeThinkingObj?.title) {
+      const byTitle = thinkingLevels.find(
+        (t) => t.title.toLowerCase() === String(activeThinkingObj.title).trim().toLowerCase()
+      );
+      if (byTitle) byTitle.selected = true;
+    }
+
+    const activeT = thinkingLevels.find((t) => t.selected);
+    return {
+      models,
+      activeModeId,
+      activeBadge,
+      thinkingLevels,
+      activeThinkingLevel: thinkingLevels.length === 0 ? "" : activeT ? activeT.id : "",
+      selectModeMeta,
+    };
+  }
+
+  function stripInternalModelFields(state) {
+    return {
+      models: state.models.map(({ _rawModeId, _rawItem, ...rest }) => rest),
+      activeBadge: state.activeBadge,
+      thinkingLevels: state.thinkingLevels.map(({ _rawThinking, ...rest }) => rest),
+      activeThinkingLevel: state.activeThinkingLevel,
+    };
   }
 
   function findModelMenuTrigger() {
@@ -658,6 +1350,11 @@
 
   function detectCurrentModelBadge() {
     if (isNotebookHost) return "Notebook";
+    const comp = findBardModeSwitcherComponent();
+    if (comp) {
+      const angBadge = readActiveModelBadgeFromAngular(comp);
+      if (angBadge) return angBadge;
+    }
     const trigger = findModelMenuTrigger();
     if (!trigger) return "";
     const parts = extractLeafParts(trigger);
@@ -665,9 +1362,9 @@
   }
 
   const MENU_OVERLAY_PANEL_SELECTOR =
-    '.cdk-overlay-pane [role="menu"], .cdk-overlay-pane .mat-mdc-menu-panel';
+    '.cdk-overlay-pane gem-popover, .cdk-overlay-pane gem-menu, .cdk-overlay-pane [role="menu"], .cdk-overlay-pane .mat-mdc-menu-panel, gem-popover, gem-menu';
   const MENU_OVERLAY_ITEM_SELECTOR =
-    '.cdk-overlay-pane [role="menu"] [role="menuitem"], .cdk-overlay-pane [role="menu"] [role="menuitemradio"], .cdk-overlay-pane [role="menu"] .mat-mdc-menu-item, .cdk-overlay-pane [role="menu"] button, .cdk-overlay-pane .mat-mdc-menu-panel [role="menuitem"], .cdk-overlay-pane .mat-mdc-menu-panel [role="menuitemradio"], .cdk-overlay-pane .mat-mdc-menu-panel .mat-mdc-menu-item, .cdk-overlay-pane .mat-mdc-menu-panel button';
+    'gem-menu-item, [data-mode-id], [data-test-id^="bard-mode-option-"], [data-test-id="thinking-level-option"], [data-test-id="thinking-level-header"], .cdk-overlay-pane [role="menu"] [role="menuitem"], .cdk-overlay-pane [role="menu"] [role="menuitemradio"], .cdk-overlay-pane [role="menu"] .mat-mdc-menu-item, .cdk-overlay-pane [role="menu"] button, .cdk-overlay-pane .mat-mdc-menu-panel [role="menuitem"], .cdk-overlay-pane .mat-mdc-menu-panel [role="menuitemradio"], .cdk-overlay-pane .mat-mdc-menu-panel .mat-mdc-menu-item, .cdk-overlay-pane .mat-mdc-menu-panel button';
 
   function isOverlayPaneVisible(pane) {
     if (!pane) return false;
@@ -991,7 +1688,7 @@
         Boolean(
           typeof p.querySelector === "function"
             ? p.querySelector(
-                '[role="menu"], [role="menuitem"], [role="menuitemradio"], .mat-mdc-menu-panel, .mat-mdc-menu-item'
+                'gem-popover, gem-menu, gem-menu-item, [data-mode-id], [role="menu"], [role="menuitem"], [role="menuitemradio"], .mat-mdc-menu-panel, .mat-mdc-menu-item'
               )
             : false
         )
@@ -1039,8 +1736,13 @@
       typeof el.querySelectorAll === "function"
         ? Array.from(
             el.querySelectorAll(
-              "gem-icon, mat-icon, .mat-icon, .google-symbols, .lumi-symbols, svg, [data-mat-icon-name], [fonticon]"
+              "gem-icon, mat-icon, .mat-icon, .google-symbols, .lumi-symbols, svg, [data-mat-icon-name], [fonticon], [fonticonname]"
             )
+          ).filter(
+            (n) =>
+              !n.hidden &&
+              !(n.classList && n.classList.contains("hidden")) &&
+              isElementVisible(n)
           )
         : [];
     const iconTexts = iconNodes
@@ -1052,7 +1754,9 @@
           : "";
         return `${n.getAttribute?.("data-mat-icon-name") || ""} ${
           n.getAttribute?.("fonticon") || ""
-        } ${n.getAttribute?.("icon") || ""} ${n.getAttribute?.("name") || ""} ${
+        } ${n.getAttribute?.("fonticonname") || ""} ${n.fontIconName || ""} ${
+          n.getAttribute?.("icon") || ""
+        } ${n.getAttribute?.("name") || ""} ${
           n.getAttribute?.("aria-label") || ""
         } ${useHref} ${n.textContent || ""}`;
       })
@@ -1103,13 +1807,23 @@
       UPSELL_BADGE_RE.test(badgeText);
 
     const rawSelected =
-      (typeof el.getAttribute === "function" && el.getAttribute("aria-checked") === "true") ||
+      (typeof el.getAttribute === "function" &&
+        (el.getAttribute("aria-checked") === "true" ||
+          el.getAttribute("aria-current") === "true" ||
+          el.getAttribute("aria-selected") === "true")) ||
       Boolean(el.classList && el.classList.contains("is-selected")) ||
       Boolean(el.classList && el.classList.contains("mdc-list-item--selected")) ||
       /\b(check|done|check_circle)\b/.test(iconTexts);
 
     return { locked, selected: !locked && rawSelected };
   }
+
+  const PANEL_QUERY_SELECTOR =
+    'gem-popover, gem-menu, [data-test-id="thinking-level-list"], [role="menu"], .mat-mdc-menu-panel';
+  const PANEL_ITEM_QUERY_SELECTOR =
+    'gem-menu-item, [data-mode-id], [data-test-id^="bard-mode-option-"], [data-test-id="thinking-level-option"], [data-test-id="thinking-level-header"], [role="menuitem"], [role="menuitemradio"], .mat-mdc-menu-item, button';
+  const PANEL_PRIMARY_ITEM_SELECTOR =
+    'gem-menu-item, [data-mode-id], [data-test-id^="bard-mode-option-"], [data-test-id="thinking-level-option"], [data-test-id="thinking-level-header"], [role="menuitem"], [role="menuitemradio"], .mat-mdc-menu-item';
 
   function getOpenMenuPanelElements(ptOverlay) {
     const panels = [];
@@ -1132,19 +1846,14 @@
       ) {
         continue;
       }
-      if (
-        typeof pane.matches === "function" &&
-        pane.matches('[role="menu"], .mat-mdc-menu-panel')
-      ) {
+      if (typeof pane.matches === "function" && pane.matches(PANEL_QUERY_SELECTOR)) {
         if (!seen.has(pane)) {
           seen.add(pane);
           panels.push(pane);
         }
       }
       if (typeof pane.querySelectorAll === "function") {
-        const subMenus = Array.from(
-          pane.querySelectorAll('[role="menu"], .mat-mdc-menu-panel')
-        );
+        const subMenus = Array.from(pane.querySelectorAll(PANEL_QUERY_SELECTOR));
         for (const m of subMenus) {
           if (!seen.has(m) && isOverlayPaneVisible(m)) {
             seen.add(m);
@@ -1155,9 +1864,7 @@
     }
 
     if (panels.length === 0) {
-      const directMenus = Array.from(
-        document.querySelectorAll('[role="menu"], .mat-mdc-menu-panel')
-      );
+      const directMenus = Array.from(document.querySelectorAll(PANEL_QUERY_SELECTOR));
       for (const m of directMenus) {
         if (seen.has(m) || !isOverlayPaneVisible(m)) continue;
         if (
@@ -1189,11 +1896,7 @@
     const seenEls = new Set();
     for (const menuEl of menuPanels) {
       if (typeof menuEl.querySelectorAll !== "function") continue;
-      const candidates = Array.from(
-        menuEl.querySelectorAll(
-          '[role="menuitem"], [role="menuitemradio"], .mat-mdc-menu-item, button'
-        )
-      );
+      const candidates = Array.from(menuEl.querySelectorAll(PANEL_ITEM_QUERY_SELECTOR));
       for (const el of candidates) {
         if (seenEls.has(el)) continue;
         seenEls.add(el);
@@ -1211,17 +1914,14 @@
       ) {
         return false;
       }
-      // Drop nested <button> when an ancestor menuitem is already collected
+      // Drop nested <button> when an ancestor menuitem / gem-menu-item is already collected
       if (
         el.tagName &&
         el.tagName.toLowerCase() === "button" &&
-        !(
-          typeof el.matches === "function" &&
-          el.matches('[role="menuitem"], [role="menuitemradio"], .mat-mdc-menu-item')
-        ) &&
+        !(typeof el.matches === "function" && el.matches(PANEL_PRIMARY_ITEM_SELECTOR)) &&
         typeof el.closest === "function"
       ) {
-        const ancItem = el.closest('[role="menuitem"], [role="menuitemradio"], .mat-mdc-menu-item');
+        const ancItem = el.closest(PANEL_PRIMARY_ITEM_SELECTOR);
         if (ancItem && ancItem !== el && rawItemSet.has(ancItem)) {
           return false;
         }
@@ -1239,14 +1939,20 @@
       const lines = extractCleanLines(item);
       if (lines.length === 0) continue;
       const title = lines[0];
-      const subtitle = lines.slice(1).join(" · ");
+      const testId = (typeof item.getAttribute === "function" && item.getAttribute("data-test-id")) || "";
 
-      if (/^(thinking\s*level|思考级别|思考程度|思考深度)/i.test(title)) {
+      if (
+        testId === "thinking-level-header" ||
+        /^(thinking\s*level|思考级别|思考程度|思考深度)/i.test(title)
+      ) {
         thinkingTrigger = item;
         continue;
       }
 
-      if (/^(low|medium|high|minimal|低|中|高)$/i.test(title)) {
+      if (
+        testId === "thinking-level-option" ||
+        /^(low|medium|high|minimal|低|中|高)$/i.test(title)
+      ) {
         const key = title.toLowerCase();
         if (!seenThinking.has(key)) {
           seenThinking.add(key);
@@ -1254,7 +1960,7 @@
           thinkingLevels.push({
             id: title,
             title,
-            subtitle,
+            subtitle: "",
             selected,
             _el: item,
           });
@@ -1262,11 +1968,10 @@
         continue;
       }
 
-      if (NON_MODEL_LABEL_RE.test(title)) {
+      if (NON_MODEL_LABEL_RE.test(title) && lines.length === 1) {
         continue;
       }
 
-      if (title.length > 42) continue;
       const pureName = extractPureModelName(lines, item);
       if (!pureName) continue;
       const key = pureName.toLowerCase();
@@ -1277,7 +1982,7 @@
       models.push({
         id: pureName,
         title: pureName,
-        subtitle,
+        subtitle: "",
         badge: pureName,
         locked,
         selected,
@@ -1333,9 +2038,73 @@
     return parsed;
   }
 
+  function matchAngularModelEntry(models, modelTarget) {
+    const norm = String(modelTarget || "").trim().toLowerCase();
+    if (!norm || norm === "gemini") return null;
+    return (
+      models.find((m) => {
+        const idL = m.id.toLowerCase();
+        const titleL = m.title.toLowerCase();
+        const badgeL = m.badge.toLowerCase();
+        const rawIdL = (m._rawModeId || "").toLowerCase();
+        return (
+          rawIdL === norm ||
+          idL === norm ||
+          titleL === norm ||
+          badgeL === norm ||
+          idL.endsWith(" " + norm) ||
+          badgeL.endsWith(" " + norm) ||
+          norm.endsWith(" " + idL)
+        );
+      }) || null
+    );
+  }
+
+  function invokeBardModeServiceFallback(comp, rawModeId) {
+    if (!comp || !comp.bardModeService || !rawModeId) return false;
+    const bms = comp.bardModeService;
+    let proto = Object.getPrototypeOf(bms);
+    while (proto && proto !== Object.prototype) {
+      for (const k of Object.getOwnPropertyNames(proto)) {
+        if (k === "constructor") continue;
+        const desc = Object.getOwnPropertyDescriptor(proto, k);
+        if (!desc || typeof desc.value !== "function") continue;
+        if (k === "Pna") {
+          try {
+            desc.value.call(bms, rawModeId);
+            return true;
+          } catch {
+            return false;
+          }
+        }
+      }
+      proto = Object.getPrototypeOf(proto);
+    }
+    return false;
+  }
+
   function discoverModelsInternal() {
     if (isNotebookHost) return Promise.resolve();
     return runWithOverlayLock(async () => {
+      // Priority 1: Zero-click Direct Angular <bard-mode-switcher> Engine
+      const comp = findBardModeSwitcherComponent();
+      if (comp) {
+        const angState = readAngularModeState(comp);
+        if (angState && angState.models.length > 0) {
+          hasEmittedModelsOnce = true;
+          const payload = stripInternalModelFields(angState);
+          emitEvent("gemini-models-state", {
+            models: payload.models,
+            activeBadge: payload.activeBadge || resolveActiveBadgeFromModels(payload.models),
+            thinkingLevels: payload.thinkingLevels,
+            activeThinkingLevel: payload.activeThinkingLevel,
+          });
+          reportStatusInternal(false);
+          return;
+        }
+      }
+
+      // Priority 2: Secondary DOM Menu Fallback (<gem-popover> / <gem-menu> / [role="menu"])
       const trigger = findModelMenuTrigger();
       if (!trigger) return;
 
@@ -1373,6 +2142,76 @@
       const norm = String(modelTarget).trim().toLowerCase();
       if (!norm || norm === "gemini") return;
 
+      // Priority 1: Zero-click Direct Angular <bard-mode-switcher> Engine
+      const comp = findBardModeSwitcherComponent();
+      if (comp) {
+        const preState = readAngularModeState(comp);
+        if (preState && preState.models.length > 0) {
+          const match = matchAngularModelEntry(preState.models, modelTarget);
+          if (match) {
+            if (match.locked) {
+              const payload = stripInternalModelFields(preState);
+              emitEvent("gemini-models-state", payload);
+              return;
+            }
+            if (!match.selected) {
+              const rawObj = match._rawItem || {};
+              const modeArg =
+                typeof rawObj.modeId === "string"
+                  ? rawObj
+                  : Object.assign({}, rawObj, {
+                      mode: rawObj.mode || 1,
+                      modeId: match._rawModeId,
+                      disabled: false,
+                      jBa: false,
+                    });
+
+              let invoked = false;
+              if (preState.selectModeMeta && typeof preState.selectModeMeta.fn === "function") {
+                try {
+                  preState.selectModeMeta.fn.call(comp, modeArg);
+                  invoked = true;
+                } catch (err) {
+                  console.warn("[GeminiBridge] Angular selectMode fn error:", err);
+                }
+              }
+
+              await sleep(35);
+              let checkState = readAngularModeState(comp);
+              const didSwitchViaProto = Boolean(
+                invoked &&
+                  checkState &&
+                  ((match._rawModeId && checkState.activeModeId === match._rawModeId) ||
+                    isModelAlreadyActive(checkState.activeBadge, match.badge))
+              );
+
+              if (!didSwitchViaProto && match._rawModeId) {
+                if (invokeBardModeServiceFallback(comp, match._rawModeId)) {
+                  await sleep(35);
+                  checkState = readAngularModeState(comp);
+                }
+              }
+
+              triggerAngularChangeDetection(comp);
+              await sleep(25);
+            }
+
+            const finalState = readAngularModeState(comp) || preState;
+            hasEmittedModelsOnce = true;
+            const payload = stripInternalModelFields(finalState);
+            emitEvent("gemini-models-state", {
+              models: payload.models,
+              activeBadge: payload.activeBadge || resolveActiveBadgeFromModels(payload.models),
+              thinkingLevels: payload.thinkingLevels,
+              activeThinkingLevel: payload.activeThinkingLevel,
+            });
+            reportStatusInternal(true);
+            return;
+          }
+        }
+      }
+
+      // Priority 2: Secondary DOM Menu Fallback
       const cur = detectCurrentModelBadge();
       if (cur && isModelAlreadyActive(cur, modelTarget)) {
         reportStatusInternal(true);
@@ -1386,24 +2225,21 @@
         await openCleanModelMenu(trigger);
 
         const parsed = parseOpenModelPanels();
-        const { models } = parsed;
-        let { thinkingLevels } = parsed;
+        const { models, thinkingLevels } = parsed;
 
-        const match =
-          models.find((m) => {
-            const idL = m.id.toLowerCase();
-            const titleL = m.title.toLowerCase();
-            const badgeL = m.badge.toLowerCase();
-            return (
-              idL === norm ||
-              titleL === norm ||
-              badgeL === norm ||
-              idL.endsWith(" " + norm) ||
-              badgeL.endsWith(" " + norm) ||
-              norm.endsWith(" " + idL)
-            );
-          }) ||
-          models.find((m) => `${m.title} ${m.subtitle}`.toLowerCase().includes(norm));
+        const match = models.find((m) => {
+          const idL = m.id.toLowerCase();
+          const titleL = m.title.toLowerCase();
+          const badgeL = m.badge.toLowerCase();
+          return (
+            idL === norm ||
+            titleL === norm ||
+            badgeL === norm ||
+            idL.endsWith(" " + norm) ||
+            badgeL.endsWith(" " + norm) ||
+            norm.endsWith(" " + idL)
+          );
+        });
 
         const didClick = Boolean(match && !match.locked && match._el);
         if (didClick) {
@@ -1429,18 +2265,6 @@
             (actualBadge ? isModelAlreadyActive(actualBadge, match.badge || match.id) : true)
         );
 
-        // When switching to a new model, inspect its submenu so thinkingLevels / activeThinkingLevel stay accurate
-        if (switchedToMatch) {
-          await openCleanModelMenu(trigger);
-          const postParsed = await expandThinkingSubmenuIfPresent(parseOpenModelPanels());
-          await closeOpenOverlays();
-          if (postParsed.models.length > 0 || postParsed.thinkingLevels.length > 0) {
-            thinkingLevels = postParsed.thinkingLevels;
-          } else {
-            thinkingLevels = [];
-          }
-        }
-
         const verifiedBadge = switchedToMatch
           ? match.badge
           : resolveActiveBadgeFromModels(models, actualBadge || cur);
@@ -1455,23 +2279,17 @@
               ? isModelAlreadyActive(verifiedBadge, rest.badge || rest.id)
               : Boolean(rest.selected)),
         }));
-        const cleanThinking = thinkingLevels.map(({ _el, ...r }) => r);
+        const nextThinking = switchedToMatch ? [] : thinkingLevels.map(({ _el, ...r }) => r);
 
         if (cleanModels.length > 0) {
           hasEmittedModelsOnce = true;
-          const activeT = cleanThinking.find((t) => t.selected);
+          const activeT = nextThinking.find((t) => t.selected);
           emitEvent("gemini-models-state", {
             models: cleanModels,
             activeBadge: verifiedBadge || resolveActiveBadgeFromModels(cleanModels, actualBadge || cur),
-            thinkingLevels: cleanThinking,
+            thinkingLevels: nextThinking,
             activeThinkingLevel:
-              cleanThinking.length === 0
-                ? ""
-                : activeT
-                ? activeT.id
-                : switchedToMatch
-                ? ""
-                : undefined,
+              nextThinking.length === 0 ? "" : activeT ? activeT.id : "",
           });
         }
         setTimeout(() => reportStatusInternal(true), 180);
@@ -1485,6 +2303,45 @@
   function setThinkingLevelInternal(levelTarget) {
     if (!levelTarget || isNotebookHost) return Promise.resolve();
     return runWithOverlayLock(async () => {
+      const norm = String(levelTarget).trim().toLowerCase();
+      if (!norm) return;
+
+      // Priority 1: Zero-click Direct Angular <bard-mode-switcher> Engine
+      const comp = findBardModeSwitcherComponent();
+      if (comp) {
+        const preState = readAngularModeState(comp);
+        const selectThinkingFn = findAngularSelectThinkingMethod(comp);
+        if (preState && preState.thinkingLevels.length > 0 && selectThinkingFn) {
+          const match = preState.thinkingLevels.find(
+            (t) => t.title.toLowerCase() === norm || t.id.toLowerCase() === norm
+          );
+          if (match && match._rawThinking) {
+            try {
+              selectThinkingFn.call(
+                comp,
+                match._rawThinking.thinkingLevel,
+                match._rawThinking.routingVariantId
+              );
+              triggerAngularChangeDetection(comp);
+              await sleep(30);
+            } catch (err) {
+              console.warn("[GeminiBridge] Angular selectThinking fn error:", err);
+            }
+            const postState = readAngularModeState(comp) || preState;
+            const payload = stripInternalModelFields(postState);
+            emitEvent("gemini-models-state", {
+              models: payload.models,
+              activeBadge: payload.activeBadge || resolveActiveBadgeFromModels(payload.models),
+              thinkingLevels: payload.thinkingLevels,
+              activeThinkingLevel: payload.activeThinkingLevel || match.id,
+            });
+            reportStatusInternal(false);
+            return;
+          }
+        }
+      }
+
+      // Priority 2: Secondary DOM Menu Fallback
       const trigger = findModelMenuTrigger();
       if (!trigger) return;
 
@@ -1493,7 +2350,6 @@
 
         const parsed = await expandThinkingSubmenuIfPresent(parseOpenModelPanels());
 
-        const norm = String(levelTarget).trim().toLowerCase();
         const match = parsed.thinkingLevels.find(
           (t) => t.title.toLowerCase() === norm || t.id.toLowerCase() === norm
         );
@@ -5429,13 +6285,16 @@
       await waitForCondition(() => !activeStreamAbort || activeStreamAbort.aborted, 60000, 250);
     }
 
-    // Background pre-sync sidebar Notebooks, Chats & Gems once idle
+    // Background pre-sync models (instant via Angular engine) & sidebar once idle
     if (isGeminiHost) {
+      if (findBardModeSwitcherComponent()) {
+        await discoverModelsInternal();
+      }
       await syncSidebarInternal();
       for (let attempt = 0; attempt < 5; attempt++) {
         if (hasEmittedModelsOnce) break;
         if (activeStreamAbort && !activeStreamAbort.aborted) break;
-        if (findModelMenuTrigger()) {
+        if (findBardModeSwitcherComponent() || findModelMenuTrigger()) {
           if (!hasEmittedModelsOnce) {
             await discoverModelsInternal();
           }

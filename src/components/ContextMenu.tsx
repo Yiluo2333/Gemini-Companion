@@ -27,7 +27,7 @@ import {
   useCompanionStore,
 } from "../store/useCompanionStore";
 import { GeminiGemItem, GeminiModelOption, WebWorkspaceItem } from "../types";
-import { formatModelShortName, isSameModel } from "../utils/modelName";
+import { isSameModel } from "../utils/modelName";
 
 interface ContextMenuProps {
   onClose: () => void;
@@ -110,13 +110,11 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   const lastDiscoverAtRef = useRef<number>(0);
   const lastSidebarSyncAtRef = useRef<number>(0);
 
-  const discoverModelsIfEmpty = () => {
-    if (availableModels.length === 0) {
-      const now = Date.now();
-      if (now - lastDiscoverAtRef.current > 1200) {
-        lastDiscoverAtRef.current = now;
-        invoke("gemini_discover_models").catch(() => {});
-      }
+  const discoverModelsOnDemand = () => {
+    const now = Date.now();
+    if (availableModels.length === 0 || now - lastDiscoverAtRef.current > 1200) {
+      lastDiscoverAtRef.current = now;
+      invoke("gemini_discover_models").catch(() => {});
     }
   };
 
@@ -150,7 +148,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     if (kind === "notebooks" || kind === "gems") {
       syncSidebarOnDemand();
     } else if (kind === "models") {
-      discoverModelsIfEmpty();
+      discoverModelsOnDemand();
     }
     const topOffset = Math.max(0, btnEl.offsetTop - 5);
     setSubAnchorTop(topOffset);
@@ -401,7 +399,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           <span className="ctx-item-left">
             <Sparkles size={13} />
             <span>
-              模型 ({formatModelShortName(selectedModelBadge) || selectedModelBadge})
+              模型 ({selectedModelBadge || "Gemini"})
             </span>
           </span>
           <ChevronRight size={12} style={{ flexShrink: 0 }} />

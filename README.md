@@ -10,12 +10,14 @@
 
 | 安装包类型 | 文件名与直链下载 | 体积 | 适用场景说明 |
 | :--- | :--- | :--- | :--- |
-| **NSIS 安装包（推荐）** | [**`Gemini_Companion_0.2.0_x64-setup.exe`**](https://github.com/Yiluo2333/Gemini-Companion/releases/download/v0.2.0/Gemini_Companion_0.2.0_x64-setup.exe) | ~2.88 MB | 标准桌面安装向导，支持自定义安装路径、自动创建桌面与开始菜单快捷方式及一键卸载 |
-| **MSI 安装包** | [**`Gemini_Companion_0.2.0_x64_en-US.msi`**](https://github.com/Yiluo2333/Gemini-Companion/releases/download/v0.2.0/Gemini_Companion_0.2.0_x64_en-US.msi) | ~4.02 MB | Windows Installer 标准安装包，适合系统级部署与软件管理 |
-| **单文件便携版** | [**`gemini-companion.exe`**](https://github.com/Yiluo2333/Gemini-Companion/releases/download/v0.2.0/gemini-companion.exe) | ~7.93 MB | 免安装绿色单文件可执行程序，放入任意目录双击即可直接启动（需系统内置 WebView2 Runtime，Windows 11 默认自带） |
+| **NSIS 安装包（推荐）** | [**`Gemini_Companion_0.2.1_x64-setup.exe`**](https://github.com/Yiluo2333/Gemini-Companion/releases/download/v0.2.1/Gemini_Companion_0.2.1_x64-setup.exe) | ~2.89 MB | 标准桌面安装向导，支持自定义安装路径、自动创建桌面与开始菜单快捷方式及一键卸载 |
+| **MSI 安装包** | [**`Gemini_Companion_0.2.1_x64_en-US.msi`**](https://github.com/Yiluo2333/Gemini-Companion/releases/download/v0.2.1/Gemini_Companion_0.2.1_x64_en-US.msi) | ~4.03 MB | Windows Installer 标准安装包，适合系统级部署与软件管理 |
+| **单文件便携版** | [**`gemini-companion.exe`**](https://github.com/Yiluo2333/Gemini-Companion/releases/download/v0.2.1/gemini-companion.exe) | ~7.94 MB | 免安装绿色单文件可执行程序，放入任意目录双击即可直接启动（需系统内置 WebView2 Runtime，Windows 11 默认自带） |
 
-### v0.2.0 更新亮点
+### v0.2.1 更新亮点
 
+- **Angular 内存组件零点击模型直调引擎**：模型探测、模型切换与思考档位（Thinking Level）切换全面升级为直接读写 Gemini 网页端 `<bard-mode-switcher>` 组件 Signal 与 `bardModeService` 内存状态，全程零菜单点击、零弹层闪烁，彻底避开连续点击触发元素周期表彩蛋，同时兼容新版 `<gem-popover>` 兜底结构。
+- **完整模型名纯净展示**：加宽后的底部工具栏与快捷菜单直接显示完整模型名称（如 `Auto`、`4 Hydrogen`、`4 Neon`、`4 Carbon`），去除缩写与冗余描述副标题。
 - **按需路由分包与 LTO 体积瘦身**：四大窗口与功能抽屉全面切换 `React.lazy` 按需分包，剔除冗余旧版字体（仅保留 `.woff2`），并开启 Rust `lto = true` + `strip = true` 编译优化，大幅缩减安装包体积与轻量浮窗冷启动内存占用。
 - **异构多屏与高分屏（Mixed-DPI）精准校准**：增强跨显示器不同缩放比例下的 `WM_DPICHANGED` 二次窗口尺寸校准、多屏副任务栏识别、截图马赛克高分屏自适应，以及桌面贴图（Pin）物理坐标原位钉住与无损 HUD 交互。
 - **长推理 / Canvas / Deep Research 完整流式同步**：支持从 Monaco / CodeMirror 6 实例直接提取非虚拟化完整 Canvas 文档，增强 Deep Research、长思考（Thinking）与图片生成的流式保活，新增跨页导航状态暂存恢复与多 Google 账号 `/u/N/` 路由兼容。
@@ -45,7 +47,7 @@
   - 对话流完整支持 **KaTeX 数学公式**、语法高亮代码块（一键复制）、联网搜索来源角标跳转、**Gemini Canvas 代码/文档面板同步预览**，以及网页原生语音与 Web Speech 双通道朗读。
 - **模型与思考深度实时同步**
   - 自动探测并双向同步账号可用的最新模型列表（如 `Auto`、`4 Hydrogen`、`4 Neon`、`4 Carbon` 等）与 `Low / Medium / High` 思考等级（Thinking Level）无缝切换。
-  - 内置网页彩蛋防误触过滤，并在紧凑两行工具栏内以化学元素符号简洁展示当前模型状态。
+  - 基于 Angular 内存组件直调实现零点击极速切换，并在工具栏与菜单中直接纯净展示完整模型名称。
 - **网页端历史会话、Google Notebook 与 Gems 角色双向同步**
   - 实时同步账号在 Gemini 网页端的近期历史对话、**Google Notebook** 笔记本及 **Gems** 专属角色列表。
   - 点击任意历史会话、Notebook 或 Gem 即可载入上下文并在桌面悬浮窗内无缝续聊。

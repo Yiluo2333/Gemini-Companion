@@ -32,7 +32,7 @@ import {
 } from "../store/useCompanionStore";
 import { GeminiStarSvg } from "./FloatingStar";
 import { GeminiModelOption, PromptTemplate } from "../types";
-import { formatModelShortName, isSameModel } from "../utils/modelName";
+import { isSameModel } from "../utils/modelName";
 import type { SendPromptOptions } from "../windows/CompanionApp";
 
 interface TwoRowBarProps {
@@ -165,6 +165,7 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const lastModelDiscoverAtRef = useRef<number>(0);
   const [slashIndex, setSlashIndex] = useState(0);
   const [ocrLoading, setOcrLoading] = useState(false);
 
@@ -467,8 +468,12 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
     e.stopPropagation();
     const next = !modelMenuOpen;
     setModelMenuOpen(next);
-    if (next && availableModels.length === 0) {
-      invoke("gemini_discover_models").catch(() => {});
+    if (next) {
+      const now = Date.now();
+      if (availableModels.length === 0 || now - lastModelDiscoverAtRef.current > 900) {
+        lastModelDiscoverAtRef.current = now;
+        invoke("gemini_discover_models").catch(() => {});
+      }
     }
   };
 
@@ -736,13 +741,8 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
               <span className="model-pill-label">
                 {activeGemTitle
                   ? `💎 ${activeGemTitle}`
-                  : `✦ ${formatModelShortName(selectedModelBadge) || selectedModelBadge}`}
+                  : `✦ ${selectedModelBadge || "Gemini"}`}
               </span>
-              {selectedThinkingLevel && !activeGemTitle && (
-                <span style={{ opacity: 0.68, fontSize: 9.5, flexShrink: 0 }}>
-                  · {selectedThinkingLevel}
-                </span>
-              )}
               <ChevronDown size={11} style={{ flexShrink: 0 }} />
             </button>
           )}
@@ -884,12 +884,7 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
                   }`}
                   onClick={() => handleSelectModel(opt)}
                 >
-                  <div>
-                    <div className="model-opt-title">{opt.badge || opt.title}</div>
-                    {opt.subtitle && (
-                      <div className="model-opt-sub">{opt.subtitle}</div>
-                    )}
-                  </div>
+                  <div className="model-opt-title">{opt.badge || opt.title}</div>
                   <div>
                     {opt.locked ? (
                       <Lock size={12.5} color="var(--md-text-muted)" />
@@ -914,7 +909,6 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
                   <button
                     key={lvl.id}
                     type="button"
-                    title={lvl.subtitle}
                     className={`thinking-seg-btn ${
                       selectedThinkingLevel.toLowerCase() === lvl.title.toLowerCase()
                         ? "active"
