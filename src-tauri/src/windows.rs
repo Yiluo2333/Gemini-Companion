@@ -4,7 +4,7 @@ use crate::capture::{
 };
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{
@@ -27,9 +27,19 @@ pub struct DragSessionOrigin {
     pub is_expanded: bool,
 }
 
+pub struct AtomicFlagResetGuard<'a>(pub &'a AtomicBool);
+
+impl Drop for AtomicFlagResetGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 pub struct AppState {
     pub latest_screenshot: Mutex<Option<CapturedScreenData>>,
     pub capture_session_seq: AtomicU64,
+    pub capture_trigger_in_flight: AtomicBool,
+    pub selection_grab_in_flight: AtomicBool,
     pub companion_was_visible: AtomicBool,
     pub companion_capture_excluded: AtomicBool,
     pub anchor_star_pos: Mutex<Option<(i32, i32)>>,
@@ -51,9 +61,12 @@ pub struct AppState {
     pub selection_popover_enabled: AtomicBool,
     pub selection_popover_visible: AtomicBool,
     pub selection_popover_shown_ms: AtomicU64,
+    pub selection_popover_fg_hwnd: AtomicIsize,
     pub pending_selection_text: Mutex<Option<String>>,
     pub pin_images: Mutex<HashMap<String, String>>,
     pub pin_counter: AtomicU64,
+    pub pending_bridge_nav: Mutex<Option<(u64, String)>>,
+    pub gemini_wake_seq: AtomicU64,
     pub last_gemini_activity_ms: AtomicU64,
     pub gemini_is_generating: AtomicBool,
     pub gemini_is_suspended: AtomicBool,
@@ -65,6 +78,8 @@ impl Default for AppState {
         Self {
             latest_screenshot: Mutex::new(None),
             capture_session_seq: AtomicU64::new(0),
+            capture_trigger_in_flight: AtomicBool::new(false),
+            selection_grab_in_flight: AtomicBool::new(false),
             companion_was_visible: AtomicBool::new(true),
             companion_capture_excluded: AtomicBool::new(false),
             anchor_star_pos: Mutex::new(None),
@@ -90,9 +105,12 @@ impl Default for AppState {
             selection_popover_enabled: AtomicBool::new(true),
             selection_popover_visible: AtomicBool::new(false),
             selection_popover_shown_ms: AtomicU64::new(0),
+            selection_popover_fg_hwnd: AtomicIsize::new(0),
             pending_selection_text: Mutex::new(None),
             pin_images: Mutex::new(HashMap::new()),
             pin_counter: AtomicU64::new(0),
+            pending_bridge_nav: Mutex::new(None),
+            gemini_wake_seq: AtomicU64::new(0),
             last_gemini_activity_ms: AtomicU64::new(now_epoch_ms()),
             gemini_is_generating: AtomicBool::new(false),
             gemini_is_suspended: AtomicBool::new(false),
@@ -180,9 +198,9 @@ pub fn set_window_rect_atomic(
     no_activate: bool,
     show: bool,
 ) {
-    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::UI::WindowsAndMessaging::{
-        SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
+        GetWindowRect, SetWindowPos, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
         SWP_SHOWWINDOW,
     };
 
@@ -209,6 +227,26 @@ pub fn set_window_rect_atomic(
                 height as i32,
                 flags,
             );
+            let mut actual = RECT::default();
+            if GetWindowRect(hwnd, &mut actual).is_ok() {
+                let actual_w = actual.right - actual.left;
+                let actual_h = actual.bottom - actual.top;
+                if actual.left != x
+                    || actual.top != y
+                    || actual_w != (width as i32)
+                    || actual_h != (height as i32)
+                {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        x,
+                        y,
+                        width as i32,
+                        height as i32,
+                        SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
         }
     } else {
         let _ = win.set_size(PhysicalSize::new(width, height));
@@ -261,13 +299,16 @@ pub fn monitor_work_area_for_point(
     let monitors = ref_win.available_monitors().unwrap_or_default();
     let matched = monitors
         .into_iter()
-        .find(|m| {
+        .min_by_key(|m| {
             let p = m.position();
             let s = m.size();
-            px >= p.x
-                && px < p.x + (s.width as i32)
-                && py >= p.y
-                && py < p.y + (s.height as i32)
+            let right_max = (p.x + (s.width as i32) - 1).max(p.x);
+            let bottom_max = (p.y + (s.height as i32) - 1).max(p.y);
+            let clamped_x = px.clamp(p.x, right_max);
+            let clamped_y = py.clamp(p.y, bottom_max);
+            let dx = (px as i64) - (clamped_x as i64);
+            let dy = (py as i64) - (clamped_y as i64);
+            dx * dx + dy * dy
         })
         .or_else(|| ref_win.primary_monitor().ok().flatten());
 
@@ -379,6 +420,48 @@ pub fn create_initial_windows(app: &AppHandle) -> tauri::Result<()> {
         }
     });
 
+    #[cfg(windows)]
+    {
+        let app_for_crash = app.clone();
+        let _ = gemini_win.with_webview(move |wv| unsafe {
+            use webview2_com::Microsoft::Web::WebView2::Win32::{
+                COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED,
+                COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED,
+            };
+            use webview2_com::ProcessFailedEventHandler;
+
+            let controller = wv.controller();
+            if let Ok(core) = controller.CoreWebView2() {
+                let core_for_reload = core.clone();
+                let app_inner = app_for_crash.clone();
+                let handler =
+                    ProcessFailedEventHandler::create(Box::new(move |_sender, args| {
+                        let mut should_reload = true;
+                        if let Some(ref a) = args {
+                            let mut kind = Default::default();
+                            if a.ProcessFailedKind(&mut kind).is_ok()
+                                && (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED
+                                    || kind
+                                        == COREWEBVIEW2_PROCESS_FAILED_KIND_UTILITY_PROCESS_EXITED)
+                            {
+                                should_reload = false;
+                            }
+                        }
+                        if should_reload {
+                            if let Some(st) = app_inner.try_state::<AppState>() {
+                                st.gemini_is_generating.store(false, Ordering::SeqCst);
+                                st.gemini_is_suspended.store(false, Ordering::SeqCst);
+                            }
+                            let _ = core_for_reload.Reload();
+                        }
+                        Ok(())
+                    }));
+                let mut token = Default::default();
+                let _ = core.add_ProcessFailed(&handler, &mut token);
+            }
+        });
+    }
+
     // 3. Pre-create hidden non-activating Selection Popover window so first Alt+P has zero cold-boot delay
     let _ = build_selection_popover_window(app)?;
 
@@ -407,30 +490,69 @@ fn spawn_gemini_idle_governor(app: AppHandle) {
             continue;
         }
 
+        let seq = state.gemini_wake_seq.load(Ordering::SeqCst);
         if let Some(gemini_win) = app.get_webview_window("gemini-web") {
-            state.gemini_is_suspended.store(true, Ordering::SeqCst);
             #[cfg(windows)]
             {
-                let _ = gemini_win.with_webview(|wv| unsafe {
+                let app_for_wv = app.clone();
+                let _ = gemini_win.with_webview(move |wv| unsafe {
                     use webview2_com::Microsoft::Web::WebView2::Win32::{
                         ICoreWebView2_19, ICoreWebView2_3, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+                        COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
                     };
                     use webview2_com::TrySuspendCompletedHandler;
                     use windows::core::Interface;
 
+                    let Some(st) = app_for_wv.try_state::<AppState>() else {
+                        return;
+                    };
+                    if st.gemini_wake_seq.load(Ordering::SeqCst) != seq
+                        || st.gemini_window_visible.load(Ordering::SeqCst)
+                        || st.gemini_is_generating.load(Ordering::SeqCst)
+                    {
+                        return;
+                    }
+                    st.gemini_is_suspended.store(true, Ordering::SeqCst);
+
                     let controller = wv.controller();
                     if let Ok(core) = controller.CoreWebView2() {
-                        if let Ok(wv19) = core.cast::<ICoreWebView2_19>() {
+                        let wv19_opt = core.cast::<ICoreWebView2_19>().ok();
+                        if let Some(ref wv19) = wv19_opt {
                             let _ = wv19
                                 .SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
                         }
                         if let Ok(wv3) = core.cast::<ICoreWebView2_3>() {
+                            let app_for_done = app_for_wv.clone();
+                            let wv3_for_done = wv3.clone();
+                            let wv19_for_done = wv19_opt;
                             let handler =
-                                TrySuspendCompletedHandler::create(Box::new(|_hr, _ok| Ok(())));
+                                TrySuspendCompletedHandler::create(Box::new(move |_hr, _ok| {
+                                    if let Some(st_done) = app_for_done.try_state::<AppState>() {
+                                        if st_done.gemini_wake_seq.load(Ordering::SeqCst) != seq
+                                            || st_done.gemini_window_visible.load(Ordering::SeqCst)
+                                            || st_done.gemini_is_generating.load(Ordering::SeqCst)
+                                        {
+                                            st_done
+                                                .gemini_is_suspended
+                                                .store(false, Ordering::SeqCst);
+                                            let _ = wv3_for_done.Resume();
+                                            if let Some(ref wv19_ref) = wv19_for_done {
+                                                let _ = wv19_ref.SetMemoryUsageTargetLevel(
+                                                    COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Ok(())
+                                }));
                             let _ = wv3.TrySuspend(&handler);
                         }
                     }
                 });
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (seq, gemini_win);
             }
         }
     });
@@ -441,6 +563,7 @@ pub fn touch_and_wake_gemini_web(app: &AppHandle) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
+    state.gemini_wake_seq.fetch_add(1, Ordering::SeqCst);
     state
         .last_gemini_activity_ms
         .store(now_epoch_ms(), Ordering::SeqCst);
@@ -1476,10 +1599,19 @@ pub fn update_anchor_from_expanded_drag(app: &AppHandle) -> Result<(), String> {
 
 /// P0-5 & P1-2: Zero-sleep instant desktop capture with DWM window rectangles and deferred reveal.
 pub fn trigger_region_screenshot(app: AppHandle, quick_send: bool) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    if state
+        .capture_trigger_in_flight
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Ok(());
+    }
+    let _in_flight_guard = AtomicFlagResetGuard(&state.capture_trigger_in_flight);
+
     let companion = app
         .get_webview_window("companion")
         .ok_or_else(|| "Companion window missing".to_string())?;
-    let state = app.state::<AppState>();
 
     let _ = hide_selection_popover_internal(&app);
 
@@ -1498,13 +1630,16 @@ pub fn trigger_region_screenshot(app: AppHandle, quick_send: bool) -> Result<(),
     let monitors = companion.available_monitors().unwrap_or_default();
     let target_mon = monitors
         .into_iter()
-        .find(|m| {
+        .min_by_key(|m| {
             let p = m.position();
             let s = m.size();
-            cx >= p.x
-                && cx < p.x + (s.width as i32)
-                && cy >= p.y
-                && cy < p.y + (s.height as i32)
+            let right_max = (p.x + (s.width as i32) - 1).max(p.x);
+            let bottom_max = (p.y + (s.height as i32) - 1).max(p.y);
+            let clamped_x = cx.clamp(p.x, right_max);
+            let clamped_y = cy.clamp(p.y, bottom_max);
+            let dx = (cx as i64) - (clamped_x as i64);
+            let dy = (cy as i64) - (clamped_y as i64);
+            dx * dx + dy * dy
         })
         .or_else(|| companion.primary_monitor().ok().flatten());
 
@@ -1683,7 +1818,9 @@ fn spawn_selection_popover_dismiss_watcher(app: AppHandle) {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
             GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
         };
-        use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetWindowRect};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetCursorPos, GetForegroundWindow, GetWindowRect,
+        };
 
         loop {
             let is_vis = app
@@ -1713,6 +1850,20 @@ fn spawn_selection_popover_dismiss_watcher(app: AppHandle) {
 
                 let shown_ms = state.selection_popover_shown_ms.load(Ordering::SeqCst);
                 if now_epoch_ms().saturating_sub(shown_ms) >= 180 {
+                    let recorded_fg = state.selection_popover_fg_hwnd.load(Ordering::SeqCst);
+                    if recorded_fg != 0 {
+                        let cur_fg = GetForegroundWindow().0 as isize;
+                        let pop_hwnd_raw = app
+                            .get_webview_window("selection-popover")
+                            .and_then(|p| p.hwnd().ok())
+                            .map(|h| h.0 as isize)
+                            .unwrap_or(0);
+                        if cur_fg != 0 && cur_fg != recorded_fg && cur_fg != pop_hwnd_raw {
+                            let _ = hide_selection_popover_internal(&app);
+                            continue;
+                        }
+                    }
+
                     let mouse_down =
                         (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0
                             || (GetAsyncKeyState(VK_RBUTTON.0 as i32) as u16 & 0x8000) != 0
@@ -1782,6 +1933,14 @@ pub fn show_selection_popover_internal(app: &AppHandle, text: String) -> Result<
     };
 
     apply_noactivate_toolwindow_style(&pop_win);
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        let fg = unsafe { GetForegroundWindow() };
+        state
+            .selection_popover_fg_hwnd
+            .store(fg.0 as isize, Ordering::SeqCst);
+    }
     state
         .selection_popover_shown_ms
         .store(now_epoch_ms(), Ordering::SeqCst);
@@ -1822,6 +1981,9 @@ pub fn hide_selection_popover_internal(app: &AppHandle) -> Result<(), String> {
         state
             .selection_popover_visible
             .store(false, Ordering::SeqCst);
+        state
+            .selection_popover_fg_hwnd
+            .store(0, Ordering::SeqCst);
     }
     if let Some(pop) = app.get_webview_window("selection-popover") {
         #[cfg(windows)]
@@ -1874,16 +2036,29 @@ pub fn create_pin_window_internal(
     let idx = state.pin_counter.fetch_add(1, Ordering::SeqCst) + 1;
     let pin_id = format!("pin_{idx}");
 
-    {
-        let mut map = state
-            .pin_images
-            .lock()
-            .map_err(|_| "Pin state lock poisoned".to_string())?;
-        map.insert(pin_id.clone(), image_data_url);
-    }
-
-    let logical_w = width.clamp(96.0, 1400.0);
-    let logical_h = height.clamp(64.0, 1000.0);
+    let raw_w = if width.is_finite() && width > 1.0 {
+        width
+    } else {
+        200.0
+    };
+    let raw_h = if height.is_finite() && height > 1.0 {
+        height
+    } else {
+        150.0
+    };
+    let down_factor = (1400.0 / raw_w).min(1000.0 / raw_h).min(1.0);
+    let mut scaled_w = raw_w * down_factor;
+    let mut scaled_h = raw_h * down_factor;
+    let up_factor = (96.0 / scaled_w)
+        .max(64.0 / scaled_h)
+        .max(1.0)
+        .min(1400.0 / scaled_w)
+        .min(1000.0 / scaled_h)
+        .max(1.0);
+    scaled_w *= up_factor;
+    scaled_h *= up_factor;
+    let logical_w = scaled_w.clamp(96.0, 1400.0);
+    let logical_h = scaled_h.clamp(64.0, 1000.0);
 
     let pin_win = WebviewWindowBuilder::new(
         app,
@@ -1897,10 +2072,18 @@ pub fn create_pin_window_internal(
     .always_on_top(true)
     .skip_taskbar(true)
     .resizable(true)
-    .shadow(true)
+    .shadow(false)
     .visible(false)
     .build()
     .map_err(|e| e.to_string())?;
+
+    {
+        let mut map = state
+            .pin_images
+            .lock()
+            .map_err(|_| "Pin state lock poisoned".to_string())?;
+        map.insert(pin_id.clone(), image_data_url);
+    }
 
     let (cx, cy) = get_cursor_physical_pos();
     let (wa_x, wa_y, wa_w, wa_h, scale) = monitor_work_area_for_point(&pin_win, cx, cy);

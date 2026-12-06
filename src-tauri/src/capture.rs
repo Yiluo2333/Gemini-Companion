@@ -185,10 +185,14 @@ pub fn enumerate_monitor_window_rects(
             String::new()
         };
         if title.is_empty() {
-            if (ex_style & WS_EX_NOACTIVATE.0) != 0 && class_name != "Shell_TrayWnd" {
+            let is_taskbar = matches!(
+                class_name.as_str(),
+                "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+            );
+            if (ex_style & WS_EX_NOACTIVATE.0) != 0 && !is_taskbar {
                 return BOOL(1);
             }
-            title = if class_name == "Shell_TrayWnd" {
+            title = if is_taskbar {
                 "Windows 任务栏".to_string()
             } else {
                 class_name

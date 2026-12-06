@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { invoke } from "@tauri-apps/api/core";
 import {
   ActiveDrawer,
   AttachedFileItem,
@@ -23,9 +24,11 @@ import {
 } from "../types";
 import {
   loadSessionsFromIdb,
+  markSessionDirty,
   MAX_STORED_SESSIONS,
   scheduleSaveSessionsToIdb,
   sortAndCapSessions,
+  stripOldTurnFileDataUrls,
 } from "../utils/idbStorage";
 
 const STORAGE_SETTINGS_KEY = "gemini_companion_settings_v2";
@@ -113,6 +116,31 @@ function loadSettings(): CompanionSettings {
   }
 }
 
+export function hasMatchingPromptTemplates(
+  inputText: string,
+  templates?: PromptTemplate[]
+): boolean {
+  if (!inputText.startsWith("/") || inputText.includes("\n")) return false;
+  const list = templates || [];
+  if (list.length === 0) return false;
+  const query = inputText.slice(1).trim().toLowerCase();
+  if (!query) return true;
+  return list.some(
+    (t) =>
+      t.trigger.toLowerCase().includes(query) ||
+      t.label.toLowerCase().includes(query)
+  );
+}
+
+export function hasConflictedHotkeySlot(
+  report: HotkeyBindReport | null | undefined
+): boolean {
+  if (!report) return false;
+  return [report.toggle, report.capture, report.selection].some(
+    (slot) => slot?.status === "conflict"
+  );
+}
+
 export interface StreamUpdatePatch {
   markdown?: string;
   thinking?: string;
@@ -124,14 +152,19 @@ export interface StreamUpdatePatch {
   errorMsg?: string;
 }
 
+export interface StartTurnOptions {
+  clearComposer?: boolean;
+}
+
 export interface RegeneratePayload {
   text: string;
+  displayText?: string;
   images: string[];
   files: AttachedFileItem[];
   quotedText: string | null;
 }
 
-interface CompanionState {
+export interface CompanionState {
   isExpanded: boolean;
   isPinned: boolean;
   expandDirection: ExpandDirection;
@@ -165,10 +198,6 @@ interface CompanionState {
   activeGemTitle: string | null;
   onNotebookHost: boolean;
   isLoadingWorkspace: boolean;
-
-  // Clipboard image hint
-  clipboardHintHash: string | null;
-  dismissedClipboardHash: string | null;
 
   // Streaming, ACK & TTS state
   isGenerating: boolean;
@@ -242,14 +271,15 @@ interface CompanionState {
   ) => void;
   updateCurrentSessionWebUrl: (url: string) => void;
 
-  setClipboardHintHash: (hash: string | null) => void;
-  dismissClipboardHint: (hash: string) => void;
-
   setAuthState: (state: GeminiAuthState) => void;
   setLoginWindowVisible: (visible: boolean) => void;
   setSpeakingState: (speaking: boolean, msgId?: string | null) => void;
 
-  startUserTurn: (userMsg: ChatMessage, requestId: string) => void;
+  startUserTurn: (
+    userMsg: ChatMessage,
+    requestId: string,
+    options?: StartTurnOptions
+  ) => void;
   updateAssistantStream: (requestId: string, patch: StreamUpdatePatch) => void;
   finishAssistantStream: (requestId: string, patch?: StreamUpdatePatch) => void;
   stopGeneratingLocal: () => void;
@@ -312,9 +342,6 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
   onNotebookHost: false,
   isLoadingWorkspace: false,
 
-  clipboardHintHash: null,
-  dismissedClipboardHash: null,
-
   isGenerating: false,
   activeRequestId: null,
   hasUnreadCompletion: false,
@@ -343,32 +370,48 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
       if (loaded.length === 0) {
         return { idbHydrated: true };
       }
-      // Keep any active session that already has user messages during boot
       const inMemActive = s.sessions.filter((x) => x.messages.length > 0);
       const map = new Map<string, ChatSession>();
       for (const item of loaded) {
-        // Clean legacy hardcoded "4 Hydrogen" placeholder on empty old sessions
         const cleanedModel =
           item.model === "4 Hydrogen" && item.messages.length === 0
             ? "Gemini"
             : item.model;
-        map.set(item.id, { ...item, model: cleanedModel });
+        map.set(item.id, stripOldTurnFileDataUrls({ ...item, model: cleanedModel }));
       }
       for (const item of inMemActive) {
-        map.set(item.id, item);
+        map.set(item.id, stripOldTurnFileDataUrls(item));
       }
       const merged = sortAndCapSessions(Array.from(map.values()));
-      const currentHasMsgs =
-        s.sessions.find((x) => x.id === s.currentSessionId)?.messages.length || 0;
-      const nextCurrentId =
-        currentHasMsgs > 0 && map.has(s.currentSessionId)
-          ? s.currentSessionId
-          : merged[0]?.id || s.currentSessionId;
+      const currentSess = s.sessions.find((x) => x.id === s.currentSessionId);
+
+      // Keep the fresh bootSession active at startup when activeDrawer === "none"
+      // instead of silently switching currentSessionId to yesterday's merged[0].
+      if (currentSess) {
+        if (currentSess.messages.length > 0 && map.has(currentSess.id)) {
+          return {
+            idbHydrated: true,
+            sessions: merged.length > 0 ? merged : [currentSess],
+            currentSessionId: currentSess.id,
+          };
+        }
+        if (currentSess.messages.length === 0 && s.activeDrawer === "none") {
+          const withFreshBoot = [
+            currentSess,
+            ...merged.filter((x) => x.id !== currentSess.id),
+          ];
+          return {
+            idbHydrated: true,
+            sessions: withFreshBoot,
+            currentSessionId: currentSess.id,
+          };
+        }
+      }
 
       return {
         idbHydrated: true,
         sessions: merged.length > 0 ? merged : [bootSession],
-        currentSessionId: nextCurrentId,
+        currentSessionId: merged[0]?.id || s.currentSessionId,
       };
     });
   },
@@ -424,11 +467,13 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
     }),
 
   setSlashMenuOpen: (slashMenuOpen) =>
-    set({
-      slashMenuOpen,
+    set((s) => ({
+      slashMenuOpen:
+        slashMenuOpen &&
+        hasMatchingPromptTemplates(s.inputText, s.settings.promptTemplates),
       modelMenuOpen: false,
       contextMenuOpen: false,
-    }),
+    })),
 
   setContextMenuOpen: (contextMenuOpen, pos = null) =>
     set((s) => ({
@@ -449,7 +494,10 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
     set((s) => ({
       inputText,
       inputSource: source ?? (inputText ? s.inputSource : "manual"),
-      slashMenuOpen: inputText.startsWith("/") && !inputText.includes("\n"),
+      slashMenuOpen: hasMatchingPromptTemplates(
+        inputText,
+        s.settings.promptTemplates
+      ),
     })),
 
   setQuotedText: (quotedText) => set({ quotedText }),
@@ -504,40 +552,55 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
 
   loadWebThreadIntoSession: (kind, title, url, messages, pastChats, notebookTitle) =>
     set((s) => {
-      const existing = s.sessions.find(
-        (x) => x.webUrl && x.webUrl === url && x.title === title
-      );
+      const cleanUrl = (url || "").trim();
+      const isGenericEntryUrl =
+        !cleanUrl ||
+        /\/app\/?([?#].*)?$/i.test(cleanUrl) ||
+        (messages.length === 0 && /\/gems?(\/[^/?#]+)?\/?([?#].*)?$/i.test(cleanUrl));
+
+      const existing = !isGenericEntryUrl
+        ? s.sessions.find((x) => Boolean(x.webUrl) && x.webUrl === cleanUrl)
+        : s.sessions.find(
+            (x) =>
+              x.id === s.currentSessionId &&
+              x.messages.length === 0 &&
+              (Boolean(s.activeGemTitle) || kind === "notebook")
+          );
+
       let nextSessions: ChatSession[];
       let targetId: string;
 
       if (existing) {
         targetId = existing.id;
+        const preserveLocalTitle =
+          kind === "chat" && Boolean(existing.customTitle) && Boolean(existing.title);
         nextSessions = s.sessions.map((x) =>
           x.id === existing.id
-            ? {
+            ? stripOldTurnFileDataUrls({
                 ...x,
-                title,
+                title: preserveLocalTitle ? x.title : title || x.title,
                 kind,
                 notebookTitle: notebookTitle ?? x.notebookTitle,
-                webUrl: url || x.webUrl,
+                webUrl: cleanUrl || x.webUrl,
                 messages,
                 pastChats: pastChats ?? x.pastChats,
+                model: s.selectedModelBadge || x.model || "Gemini",
                 updatedAt: Date.now(),
-              }
+              })
             : x
         );
       } else {
-        const newSess: ChatSession = {
+        const newSess: ChatSession = stripOldTurnFileDataUrls({
           id: `web_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           title,
           kind,
           notebookTitle,
-          webUrl: url,
+          webUrl: cleanUrl,
           messages,
           pastChats,
           model: s.selectedModelBadge || "Gemini",
           updatedAt: Date.now(),
-        };
+        });
         targetId = newSess.id;
         nextSessions = sortAndCapSessions([newSess, ...s.sessions]).slice(
           0,
@@ -545,7 +608,7 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
         );
       }
 
-      scheduleSaveSessionsToIdb(nextSessions);
+      scheduleSaveSessionsToIdb(nextSessions, { dirtyIds: [targetId] });
       return {
         sessions: nextSessions,
         currentSessionId: targetId,
@@ -560,14 +623,9 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
       const updated = s.sessions.map((sess) =>
         sess.id === s.currentSessionId ? { ...sess, webUrl: url } : sess
       );
-      scheduleSaveSessionsToIdb(updated);
+      scheduleSaveSessionsToIdb(updated, { dirtyIds: [s.currentSessionId] });
       return { sessions: updated };
     }),
-
-  setClipboardHintHash: (hash) => set({ clipboardHintHash: hash }),
-
-  dismissClipboardHint: (hash) =>
-    set({ dismissedClipboardHash: hash, clipboardHintHash: null }),
 
   setAuthState: (authState) =>
     set((s) => {
@@ -601,21 +659,25 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
       speakingMsgId: isSpeaking ? (msgId !== undefined ? msgId : s.speakingMsgId) : null,
     })),
 
-  startUserTurn: (userMsg, requestId) =>
+  startUserTurn: (userMsg, requestId, options) =>
     set((s) => {
+      const clearComposer = options?.clearComposer ?? true;
+      const resolvedModel = s.authState.isNotebookMode
+        ? "Notebook"
+        : s.activeGemTitle || s.selectedModelBadge || "Gemini";
+
       const assistantPlaceholder: ChatMessage = {
         id: `ast_${requestId}`,
         role: "assistant",
         content: "",
         thinking: "",
-        model: s.authState.isNotebookMode
-          ? "Notebook"
-          : s.activeGemTitle || s.selectedModelBadge || "Gemini",
+        model: resolvedModel,
         createdAt: Date.now(),
       };
 
       const fallbackTitle =
         userMsg.content ||
+        userMsg.rawPrompt ||
         (userMsg.files && userMsg.files.length > 0
           ? `文件: ${userMsg.files[0].name}`
           : "截图提问");
@@ -623,19 +685,22 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
       const updatedSessions = s.sessions.map((sess) => {
         if (sess.id !== s.currentSessionId) return sess;
         const autoTitle =
-          sess.messages.length === 0 && sess.title === "新对话"
+          sess.messages.length === 0 && sess.title === "新对话" && !sess.customTitle
             ? fallbackTitle.replace(/\s+/g, " ").slice(0, 28)
             : sess.title;
-        return {
+        return stripOldTurnFileDataUrls({
           ...sess,
           title: autoTitle,
           gemTitle: s.activeGemTitle || sess.gemTitle,
+          model: resolvedModel || sess.model,
           updatedAt: Date.now(),
           messages: [...sess.messages, userMsg, assistantPlaceholder],
-        };
+        });
       });
 
-      scheduleSaveSessionsToIdb(updatedSessions);
+      scheduleSaveSessionsToIdb(updatedSessions, {
+        dirtyIds: [s.currentSessionId],
+      });
 
       return {
         sessions: updatedSessions,
@@ -643,13 +708,13 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
         activeRequestId: requestId,
         activeDrawer: "chat",
         modelMenuOpen: false,
-        slashMenuOpen: false,
-        expandedComposer: false,
-        inputText: "",
-        inputSource: "manual",
-        quotedText: null,
-        attachedImages: [],
-        attachedFiles: [],
+        slashMenuOpen: clearComposer ? false : s.slashMenuOpen,
+        expandedComposer: clearComposer ? false : s.expandedComposer,
+        inputText: clearComposer ? "" : s.inputText,
+        inputSource: clearComposer ? "manual" : s.inputSource,
+        quotedText: clearComposer ? null : s.quotedText,
+        attachedImages: clearComposer ? [] : s.attachedImages,
+        attachedFiles: clearComposer ? [] : s.attachedFiles,
       };
     }),
 
@@ -658,9 +723,11 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
       const targetId = `ast_${requestId}`;
       const updated = s.sessions.map((sess) => {
         if (!sess.messages.some((m) => m.id === targetId)) return sess;
+        markSessionDirty(sess.id);
         return {
           ...sess,
           webUrl: patch.sessionWebUrl || sess.webUrl,
+          model: patch.model || sess.model,
           updatedAt: Date.now(),
           messages: sess.messages.map((m) =>
             m.id === targetId
@@ -683,11 +750,14 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
   finishAssistantStream: (requestId, patch = {}) =>
     set((s) => {
       const targetId = `ast_${requestId}`;
+      const dirtyIds: string[] = [];
       const updated = s.sessions.map((sess) => {
         if (!sess.messages.some((m) => m.id === targetId)) return sess;
+        dirtyIds.push(sess.id);
         return {
           ...sess,
           webUrl: patch.sessionWebUrl || sess.webUrl,
+          model: patch.model || sess.model,
           updatedAt: Date.now(),
           messages: sess.messages.map((m) => {
             if (m.id !== targetId) return m;
@@ -714,20 +784,48 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
         };
       });
 
-      scheduleSaveSessionsToIdb(updated, true);
+      scheduleSaveSessionsToIdb(updated, { immediate: true, dirtyIds });
 
+      const isActiveReq = !s.activeRequestId || s.activeRequestId === requestId;
       return {
         sessions: updated,
-        isGenerating: false,
-        activeRequestId: null,
-        hasUnreadCompletion: !s.isExpanded,
+        isGenerating: isActiveReq ? false : s.isGenerating,
+        activeRequestId: isActiveReq ? null : s.activeRequestId,
+        hasUnreadCompletion: isActiveReq ? !s.isExpanded : s.hasUnreadCompletion,
       };
     }),
 
   stopGeneratingLocal: () =>
     set((s) => {
-      scheduleSaveSessionsToIdb(s.sessions, true);
+      if (!s.isGenerating && !s.activeRequestId) {
+        return {};
+      }
+      const targetId = s.activeRequestId ? `ast_${s.activeRequestId}` : null;
+      const dirtyIds: string[] = [];
+      const updated = targetId
+        ? s.sessions.map((sess) => {
+            if (!sess.messages.some((m) => m.id === targetId)) return sess;
+            dirtyIds.push(sess.id);
+            return {
+              ...sess,
+              updatedAt: Date.now(),
+              messages: sess.messages.map((m) => {
+                if (m.id !== targetId) return m;
+                const hasRichMedia =
+                  (m.generatedImages && m.generatedImages.length > 0) ||
+                  Boolean(m.canvas);
+                return {
+                  ...m,
+                  content: m.content || (hasRichMedia ? "" : "*(已停止生成)*"),
+                };
+              }),
+            };
+          })
+        : s.sessions;
+
+      scheduleSaveSessionsToIdb(updated, { immediate: true, dirtyIds });
       return {
+        sessions: updated,
         isGenerating: false,
         activeRequestId: null,
       };
@@ -741,17 +839,43 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
       if (idx === -1) return {};
       const targetMsg = sess.messages[idx];
       const truncated = sess.messages.slice(0, idx);
+      const resetToEmptyRoot = idx === 0;
+
+      if (resetToEmptyRoot) {
+        invoke("gemini_new_chat").catch(() => {});
+      }
+
       const updated = s.sessions.map((x) =>
-        x.id === sess.id ? { ...x, messages: truncated, updatedAt: Date.now() } : x
+        x.id === sess.id
+          ? {
+              ...x,
+              webUrl: resetToEmptyRoot ? undefined : x.webUrl,
+              messages: truncated,
+              updatedAt: Date.now(),
+            }
+          : x
       );
-      scheduleSaveSessionsToIdb(updated, true);
+      scheduleSaveSessionsToIdb(updated, {
+        immediate: true,
+        dirtyIds: [sess.id],
+      });
+
+      const restoredText = targetMsg.rawPrompt || targetMsg.content || "";
+      const restoredFiles = targetMsg.files
+        ? targetMsg.files.filter((f) => Boolean(f.dataUrl))
+        : [];
+
       return {
         sessions: updated,
-        inputText: targetMsg.content || "",
+        inputText: restoredText,
         inputSource: "manual",
+        slashMenuOpen: hasMatchingPromptTemplates(
+          restoredText,
+          s.settings.promptTemplates
+        ),
         quotedText: targetMsg.quotedText || null,
         attachedImages: targetMsg.images ? [...targetMsg.images] : [],
-        attachedFiles: targetMsg.files ? [...targetMsg.files] : [],
+        attachedFiles: restoredFiles,
         focusComposerTick: s.focusComposerTick + 1,
       };
     }),
@@ -784,18 +908,34 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
     if (userIdx === -1) return null;
 
     const userMsg = sess.messages[userIdx];
+    const effectiveRaw = userMsg.rawPrompt || userMsg.content || "";
     const payload: RegeneratePayload = {
-      text: userMsg.content || "",
+      text: effectiveRaw,
+      displayText:
+        userMsg.rawPrompt && userMsg.content && userMsg.content !== userMsg.rawPrompt
+          ? userMsg.content
+          : undefined,
       images: userMsg.images ? [...userMsg.images] : [],
-      files: userMsg.files ? [...userMsg.files] : [],
+      files: userMsg.files ? userMsg.files.filter((f) => Boolean(f.dataUrl)) : [],
       quotedText: userMsg.quotedText || null,
     };
 
     const truncated = sess.messages.slice(0, userIdx);
+    const clearWebUrl = userIdx === 0 && sess.kind !== "notebook";
     const updated = s.sessions.map((x) =>
-      x.id === sess.id ? { ...x, messages: truncated, updatedAt: Date.now() } : x
+      x.id === sess.id
+        ? {
+            ...x,
+            webUrl: clearWebUrl ? undefined : x.webUrl,
+            messages: truncated,
+            updatedAt: Date.now(),
+          }
+        : x
     );
-    scheduleSaveSessionsToIdb(updated, true);
+    scheduleSaveSessionsToIdb(updated, {
+      immediate: true,
+      dirtyIds: [sess.id],
+    });
     set({ sessions: updated });
     return payload;
   },
@@ -803,7 +943,9 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
   createNewSession: () =>
     set((s) => {
       const fresh = createEmptySession(s.selectedModelBadge || "Gemini");
-      const kept = s.sessions.filter((x) => x.messages.length > 0 || x.pinned);
+      const kept = s.sessions.filter(
+        (x) => x.messages.length > 0 || x.pinned || Boolean(x.webUrl)
+      );
       const next = [fresh, ...kept];
       scheduleSaveSessionsToIdb(next);
       return {
@@ -832,7 +974,10 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
       const filtered = s.sessions.filter((x) => x.id !== sessionId);
       if (filtered.length === 0) {
         const fresh = createEmptySession(s.selectedModelBadge || "Gemini");
-        scheduleSaveSessionsToIdb([fresh], true);
+        scheduleSaveSessionsToIdb([fresh], {
+          immediate: true,
+          deletedIds: [sessionId],
+        });
         return {
           sessions: [fresh],
           currentSessionId: fresh.id,
@@ -841,7 +986,10 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
       }
       const nextCurrent =
         s.currentSessionId === sessionId ? filtered[0].id : s.currentSessionId;
-      scheduleSaveSessionsToIdb(filtered, true);
+      scheduleSaveSessionsToIdb(filtered, {
+        immediate: true,
+        deletedIds: [sessionId],
+      });
       return {
         sessions: filtered,
         currentSessionId: nextCurrent,
@@ -853,9 +1001,14 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
       const trimmed = title.trim();
       if (!trimmed) return {};
       const updated = s.sessions.map((x) =>
-        x.id === sessionId ? { ...x, title: trimmed, updatedAt: Date.now() } : x
+        x.id === sessionId
+          ? { ...x, title: trimmed, customTitle: true, updatedAt: Date.now() }
+          : x
       );
-      scheduleSaveSessionsToIdb(updated, true);
+      scheduleSaveSessionsToIdb(updated, {
+        immediate: true,
+        dirtyIds: [sessionId],
+      });
       return { sessions: updated };
     }),
 
@@ -866,7 +1019,10 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
           x.id === sessionId ? { ...x, pinned: !x.pinned } : x
         )
       );
-      scheduleSaveSessionsToIdb(updated, true);
+      scheduleSaveSessionsToIdb(updated, {
+        immediate: true,
+        dirtyIds: [sessionId],
+      });
       return { sessions: updated };
     }),
 
@@ -878,11 +1034,24 @@ export const useCompanionStore = create<CompanionState>((set, get) => ({
       } catch {
         // ignore
       }
-      return { settings: merged };
+      return {
+        settings: merged,
+        slashMenuOpen: s.slashMenuOpen
+          ? hasMatchingPromptTemplates(s.inputText, merged.promptTemplates)
+          : false,
+      };
     }),
 
   setHotkeyReport: (hotkeyReport) => set({ hotkeyReport }),
 }));
+
+export function cancelActiveGenerationIfRunning(): void {
+  const st = useCompanionStore.getState();
+  if (!st.isGenerating && !st.activeRequestId) return;
+  invoke("gemini_stop_generation").catch(() => {});
+  invoke("set_gemini_generating_state", { generating: false }).catch(() => {});
+  st.stopGeneratingLocal();
+}
 
 const EXT_MIME_MAP: Record<string, string> = {
   pdf: "application/pdf",

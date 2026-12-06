@@ -3,10 +3,13 @@ import { invoke } from "@tauri-apps/api/core";
 import {
   enable as enableAutostart,
   disable as disableAutostart,
+  isEnabled as isAutostartEnabled,
 } from "@tauri-apps/plugin-autostart";
+import { useShallow } from "zustand/react/shallow";
 import {
   AlertTriangle,
   Check,
+  Download,
   ExternalLink,
   LogOut,
   Plus,
@@ -24,6 +27,54 @@ import {
 import { HotkeyBindReport, HotkeySlotStatus, PromptTemplate, ThemeMode } from "../types";
 
 type HotkeySlotKey = "toggle" | "capture" | "selection";
+
+const CURRENT_APP_VERSION = "0.2.0";
+const GITHUB_REPO_URL = "https://github.com/Yiluo2333/Gemini-Companion";
+const GITHUB_RELEASES_URL = "https://github.com/Yiluo2333/Gemini-Companion/releases";
+const GITHUB_LATEST_API_URL =
+  "https://api.github.com/repos/Yiluo2333/Gemini-Companion/releases/latest";
+
+interface GitHubReleaseAsset {
+  name?: string;
+  browser_download_url?: string;
+}
+
+interface GitHubLatestReleaseResponse {
+  tag_name?: string;
+  name?: string;
+  html_url?: string;
+  assets?: GitHubReleaseAsset[];
+}
+
+interface ReleaseCheckState {
+  status: "idle" | "checking" | "up-to-date" | "available" | "error";
+  latestTag?: string;
+  downloadUrl?: string;
+  releasePageUrl?: string;
+  errorText?: string;
+}
+
+function compareSemver(remoteTag: string, localVer: string): number {
+  const parse = (raw: string) => {
+    const clean = raw.trim().replace(/^[vV]/, "");
+    const [core, pre] = clean.split("-", 2);
+    const nums = core.split(".").map((n) => Number.parseInt(n, 10) || 0);
+    return {
+      major: nums[0] || 0,
+      minor: nums[1] || 0,
+      patch: nums[2] || 0,
+      hasPre: Boolean(pre),
+    };
+  };
+  const r = parse(remoteTag);
+  const l = parse(localVer);
+  if (r.major !== l.major) return r.major > l.major ? 1 : -1;
+  if (r.minor !== l.minor) return r.minor > l.minor ? 1 : -1;
+  if (r.patch !== l.patch) return r.patch > l.patch ? 1 : -1;
+  if (l.hasPre && !r.hasPre) return 1;
+  if (!l.hasPre && r.hasPre) return -1;
+  return 0;
+}
 
 function codeToAcceleratorKey(code: string): string | null {
   if (/^Key[A-Z]$/.test(code)) return code.slice(3);
@@ -105,7 +156,17 @@ export const SettingsDrawer: React.FC = () => {
     authState,
     loginWindowVisible,
     setActiveDrawer,
-  } = useCompanionStore();
+  } = useCompanionStore(
+    useShallow((s) => ({
+      settings: s.settings,
+      updateSettings: s.updateSettings,
+      hotkeyReport: s.hotkeyReport,
+      setHotkeyReport: s.setHotkeyReport,
+      authState: s.authState,
+      loginWindowVisible: s.loginWindowVisible,
+      setActiveDrawer: s.setActiveDrawer,
+    }))
+  );
 
   const [recordingSlot, setRecordingSlot] = useState<HotkeySlotKey | null>(null);
   const [livePreview, setLivePreview] = useState<string>("");
@@ -115,6 +176,10 @@ export const SettingsDrawer: React.FC = () => {
   const [tplTrigger, setTplTrigger] = useState("");
   const [tplLabel, setTplLabel] = useState("");
   const [tplPrompt, setTplPrompt] = useState("");
+
+  const [releaseState, setReleaseState] = useState<ReleaseCheckState>({
+    status: "idle",
+  });
 
   const applyAndVerifyHotkeys = async (next: {
     toggleHotkey: string;
@@ -131,16 +196,33 @@ export const SettingsDrawer: React.FC = () => {
   };
 
   useEffect(() => {
+    let cancelled = false;
+
+    // Reconcile `settings.autoStart` with OS autostart registration on mount
+    isAutostartEnabled()
+      .then((enabled) => {
+        if (cancelled) return;
+        const cur = useCompanionStore.getState().settings.autoStart;
+        if (Boolean(enabled) !== cur) {
+          updateSettings({ autoStart: Boolean(enabled) });
+        }
+      })
+      .catch(() => {});
+
     if (!hotkeyReport) {
       invoke<HotkeyBindReport>("update_global_hotkeys", {
         toggleHotkey: settings.toggleHotkey,
         captureHotkey: settings.captureHotkey,
         selectionHotkey: settings.selectionHotkey,
       })
-        .then((report) => setHotkeyReport(report))
+        .then((report) => {
+          if (!cancelled) setHotkeyReport(report);
+        })
         .catch(() => {});
     }
+
     return () => {
+      cancelled = true;
       if (recordingSlotRef.current) {
         invoke<HotkeyBindReport | null>("set_hotkeys_suspended", { suspended: false })
           .then((rep) => {
@@ -403,6 +485,77 @@ export const SettingsDrawer: React.FC = () => {
     updateSettings({ promptTemplates: nextList });
   };
 
+  const handleCheckForUpdates = async () => {
+    if (releaseState.status === "checking") return;
+    setReleaseState({ status: "checking" });
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 8500);
+
+    try {
+      const resp = await fetch(GITHUB_LATEST_API_URL, {
+        headers: {
+          Accept: "application/vnd.github+json",
+        },
+        signal: controller.signal,
+      });
+
+      if (resp.status === 404) {
+        setReleaseState({
+          status: "up-to-date",
+          latestTag: `v${CURRENT_APP_VERSION}`,
+        });
+        return;
+      }
+
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status}`);
+      }
+
+      const data = (await resp.json()) as GitHubLatestReleaseResponse;
+      const remoteTag = (data.tag_name || "").trim();
+      if (!remoteTag) {
+        setReleaseState({
+          status: "up-to-date",
+          latestTag: `v${CURRENT_APP_VERSION}`,
+        });
+        return;
+      }
+
+      const cmp = compareSemver(remoteTag, CURRENT_APP_VERSION);
+      const releasePageUrl = data.html_url || GITHUB_RELEASES_URL;
+      const assets = Array.isArray(data.assets) ? data.assets : [];
+      const setupAsset =
+        assets.find((a) =>
+          (a.name || "").toLowerCase().endsWith("-setup.exe")
+        ) ||
+        assets.find((a) => (a.name || "").toLowerCase().endsWith(".msi")) ||
+        assets.find((a) => (a.name || "").toLowerCase().endsWith(".exe"));
+
+      if (cmp > 0) {
+        setReleaseState({
+          status: "available",
+          latestTag: remoteTag.startsWith("v") ? remoteTag : `v${remoteTag}`,
+          downloadUrl: setupAsset?.browser_download_url || releasePageUrl,
+          releasePageUrl,
+        });
+      } else {
+        setReleaseState({
+          status: "up-to-date",
+          latestTag: remoteTag.startsWith("v") ? remoteTag : `v${remoteTag}`,
+          releasePageUrl,
+        });
+      }
+    } catch {
+      setReleaseState({
+        status: "error",
+        errorText: "网络受限或请求超时，可直接前往 GitHub Releases 查看",
+      });
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  };
+
   return (
     <div className="drawer-body">
       <div className="drawer-header">
@@ -634,7 +787,9 @@ export const SettingsDrawer: React.FC = () => {
             <div className="setting-label">
               <span>划词弹出快捷动作胶囊</span>
               <span className="setting-sub">
-                选中屏幕文本时在光标旁弹出「翻译/解释/润色/总结」小浮条
+                {`按下 ${formatShortcutLabel(
+                  settings.selectionHotkey || "Alt+Q"
+                )} 取词时在光标旁弹出「翻译/解释/润色/总结」小浮条`}
               </span>
             </div>
             <input
@@ -735,6 +890,149 @@ export const SettingsDrawer: React.FC = () => {
               onChange={(e) => handleAutostartChange(e.target.checked)}
             />
           </label>
+        </div>
+
+        {/* 关于与版本更新检查卡片 */}
+        <div className="setting-card">
+          <div className="setting-row">
+            <div className="setting-label">
+              <strong>关于与检查更新 (v{CURRENT_APP_VERSION})</strong>
+              <span className="setting-sub">
+                Gemini Desktop Companion · 当前版本 v{CURRENT_APP_VERSION}
+              </span>
+            </div>
+
+            <div style={{ display: "inline-flex", gap: 4, flexShrink: 0 }}>
+              <button
+                type="button"
+                className="pill-btn active"
+                style={{ height: 22, padding: "0 8px", fontSize: 10.5 }}
+                disabled={releaseState.status === "checking"}
+                onClick={() => void handleCheckForUpdates()}
+              >
+                <RefreshCw
+                  size={10.5}
+                  className={releaseState.status === "checking" ? "spin-icon" : ""}
+                />
+                <span>
+                  {releaseState.status === "checking" ? "检查中..." : "检查更新"}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                className="pill-btn"
+                style={{ height: 22, padding: "0 7px", fontSize: 10.5 }}
+                title="在默认浏览器打开 GitHub 开源仓库"
+                onClick={() =>
+                  invoke("open_external_url", { url: GITHUB_REPO_URL }).catch(() => {})
+                }
+              >
+                <ExternalLink size={10.5} />
+                <span>GitHub</span>
+              </button>
+            </div>
+          </div>
+
+          {releaseState.status === "up-to-date" && (
+            <div
+              style={{
+                fontSize: 11,
+                color: "var(--md-success)",
+                background: "var(--md-success-bg)",
+                padding: "4px 8px",
+                borderRadius: 8,
+                display: "flex",
+                alignItems: "center",
+                gap: 5,
+              }}
+            >
+              <Check size={12} />
+              <span>当前已是最新版本 (v{CURRENT_APP_VERSION})</span>
+            </div>
+          )}
+
+          {releaseState.status === "available" && (
+            <div
+              style={{
+                fontSize: 11,
+                background: "var(--md-primary-container)",
+                color: "var(--md-on-primary-container)",
+                padding: "6px 9px",
+                borderRadius: 9,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 6,
+                flexWrap: "wrap",
+              }}
+            >
+              <span style={{ fontWeight: 600 }}>
+                ✦ 发现新版本 {releaseState.latestTag}
+              </span>
+              <div style={{ display: "inline-flex", gap: 4 }}>
+                <button
+                  type="button"
+                  className="pill-btn active"
+                  style={{ height: 22, padding: "0 8px", fontSize: 10.5 }}
+                  onClick={() =>
+                    invoke("open_external_url", {
+                      url: releaseState.downloadUrl || GITHUB_RELEASES_URL,
+                    }).catch(() => {})
+                  }
+                >
+                  <Download size={10.5} />
+                  <span>一键下载新版本</span>
+                </button>
+                {releaseState.releasePageUrl &&
+                  releaseState.releasePageUrl !== releaseState.downloadUrl && (
+                    <button
+                      type="button"
+                      className="pill-btn"
+                      style={{ height: 22, padding: "0 7px", fontSize: 10.5 }}
+                      onClick={() =>
+                        invoke("open_external_url", {
+                          url: releaseState.releasePageUrl,
+                        }).catch(() => {})
+                      }
+                    >
+                      <span>日志</span>
+                    </button>
+                  )}
+              </div>
+            </div>
+          )}
+
+          {releaseState.status === "error" && (
+            <div
+              style={{
+                fontSize: 11,
+                color: "var(--md-text-secondary)",
+                background: "var(--md-surface-container)",
+                padding: "5px 8px",
+                borderRadius: 8,
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 6,
+              }}
+            >
+              <span>{releaseState.errorText}</span>
+              <button
+                type="button"
+                className="pill-btn"
+                style={{ height: 21, padding: "0 7px", fontSize: 10.5, flexShrink: 0 }}
+                onClick={() =>
+                  invoke("open_external_url", { url: GITHUB_RELEASES_URL }).catch(
+                    () => {}
+                  )
+                }
+              >
+                <ExternalLink size={10} />
+                <span>打开 Releases</span>
+              </button>
+            </div>
+          )}
         </div>
       </div>
     </div>

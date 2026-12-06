@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { useShallow } from "zustand/react/shallow";
 import {
   BookOpen,
   Camera,
@@ -23,7 +24,12 @@ import {
   Square,
   X,
 } from "lucide-react";
-import { ingestFilesIntoStore, useCompanionStore } from "../store/useCompanionStore";
+import {
+  cancelActiveGenerationIfRunning,
+  hasConflictedHotkeySlot,
+  ingestFilesIntoStore,
+  useCompanionStore,
+} from "../store/useCompanionStore";
 import { GeminiStarSvg } from "./FloatingStar";
 import { GeminiModelOption, PromptTemplate } from "../types";
 import { formatModelShortName, isSameModel } from "../utils/modelName";
@@ -93,28 +99,75 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
     setPinned,
     activeDrawer,
     setActiveDrawer,
-    sessions,
-    currentSessionId,
+    hasChatPanelContent,
+    isNotebookSession,
+    currentSessionTitle,
     createNewSession,
-    authState,
+    loggedIn,
+    hasGuestComposer,
+    isStandaloneNotebookHost,
     activeGemTitle,
-    clipboardHintHash,
-    dismissClipboardHint,
-    settings,
-  } = useCompanionStore();
+    promptTemplates,
+    captureHotkey,
+    hasHotkeyConflict,
+  } = useCompanionStore(
+    useShallow((s) => {
+      const curSess = s.sessions.find((x) => x.id === s.currentSessionId);
+      return {
+        isExpanded: s.isExpanded,
+        expandDirection: s.expandDirection,
+        inputText: s.inputText,
+        inputSource: s.inputSource,
+        setInputText: s.setInputText,
+        quotedText: s.quotedText,
+        setQuotedText: s.setQuotedText,
+        attachedImages: s.attachedImages,
+        addAttachedImage: s.addAttachedImage,
+        removeAttachedImage: s.removeAttachedImage,
+        attachedFiles: s.attachedFiles,
+        removeAttachedFile: s.removeAttachedFile,
+        selectedModelBadge: s.selectedModelBadge,
+        setSelectedModelBadge: s.setSelectedModelBadge,
+        availableModels: s.availableModels,
+        thinkingLevels: s.thinkingLevels,
+        selectedThinkingLevel: s.selectedThinkingLevel,
+        setSelectedThinkingLevel: s.setSelectedThinkingLevel,
+        modelMenuOpen: s.modelMenuOpen,
+        setModelMenuOpen: s.setModelMenuOpen,
+        slashMenuOpen: s.slashMenuOpen,
+        setSlashMenuOpen: s.setSlashMenuOpen,
+        expandedComposer: s.expandedComposer,
+        setExpandedComposer: s.setExpandedComposer,
+        focusComposerTick: s.focusComposerTick,
+        setLightbox: s.setLightbox,
+        isGenerating: s.isGenerating,
+        isPinned: s.isPinned,
+        setPinned: s.setPinned,
+        activeDrawer: s.activeDrawer,
+        setActiveDrawer: s.setActiveDrawer,
+        hasChatPanelContent:
+          (curSess?.messages.length || 0) > 0 ||
+          (curSess?.pastChats?.length || 0) > 0 ||
+          curSess?.kind === "notebook",
+        isNotebookSession: curSess?.kind === "notebook",
+        currentSessionTitle: curSess?.title || "",
+        createNewSession: s.createNewSession,
+        loggedIn: s.authState.loggedIn,
+        hasGuestComposer: s.authState.hasGuestComposer,
+        isStandaloneNotebookHost: Boolean(s.authState.isNotebookMode),
+        activeGemTitle: s.activeGemTitle,
+        promptTemplates: s.settings.promptTemplates,
+        captureHotkey: s.settings.captureHotkey,
+        hasHotkeyConflict: hasConflictedHotkeySlot(s.hotkeyReport),
+      };
+    })
+  );
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [slashIndex, setSlashIndex] = useState(0);
   const [ocrLoading, setOcrLoading] = useState(false);
 
-  const currentSession = sessions.find((s) => s.id === currentSessionId);
-  const hasChatPanelContent =
-    (currentSession?.messages.length || 0) > 0 ||
-    (currentSession?.pastChats?.length || 0) > 0 ||
-    currentSession?.kind === "notebook";
-  const isNotebookSession = currentSession?.kind === "notebook";
-  const isStandaloneNotebookHost = Boolean(authState.isNotebookMode);
   const popMenuUpward = expandDirection === "up";
 
   // Auto-focus composer at end of text upon expand, selection grab, or screenshot attach
@@ -152,18 +205,21 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
   const filteredTemplates = useMemo(() => {
     if (!slashMenuOpen || !inputText.startsWith("/")) return [];
     const query = inputText.slice(1).trim().toLowerCase();
-    const list = settings.promptTemplates || [];
+    const list = promptTemplates || [];
     if (!query) return list;
     return list.filter(
       (t) =>
         t.trigger.toLowerCase().includes(query) ||
         t.label.toLowerCase().includes(query)
     );
-  }, [slashMenuOpen, inputText, settings.promptTemplates]);
+  }, [slashMenuOpen, inputText, promptTemplates]);
 
   useEffect(() => {
     setSlashIndex(0);
-  }, [filteredTemplates.length, slashMenuOpen]);
+    if (slashMenuOpen && filteredTemplates.length === 0) {
+      setSlashMenuOpen(false);
+    }
+  }, [filteredTemplates.length, slashMenuOpen, setSlashMenuOpen]);
 
   const applySlashTemplate = (tpl: PromptTemplate) => {
     setSlashMenuOpen(false);
@@ -210,6 +266,7 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
             onSend({
               overrideText: "请详细解析图片中的内容并给出清晰准确的解答。",
               displayText: "📖 解析截图内容",
+              clearComposer: true,
             }),
         },
         {
@@ -226,6 +283,7 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
               overrideText:
                 "请识别图片中的数学公式或结构内容，输出标准 Markdown + LaTeX 源码并附必要说明。",
               displayText: "∑ 提取图中公式转 LaTeX",
+              clearComposer: true,
             }),
         },
         {
@@ -236,6 +294,7 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
               overrideText:
                 "请识别图片中的文字并精准翻译（外文译为中文，中文译为英文），保持原有段落层次。",
               displayText: "🌐 翻译截图内容",
+              clearComposer: true,
             }),
         },
       ];
@@ -254,6 +313,7 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
           overrideText: `${prefix}${selectionBody}`,
           overrideQuote: null,
           displayText: `${title}：\n${selectionBody}`,
+          clearComposer: true,
         });
       };
       return [
@@ -372,14 +432,16 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
 
     // Recall previous user message on ArrowUp in empty composer
     if (e.key === "ArrowUp" && !inputText && !isIme) {
-      const msgs = currentSession?.messages || [];
+      const st = useCompanionStore.getState();
+      const curSess = st.sessions.find((x) => x.id === st.currentSessionId);
+      const msgs = curSess?.messages || [];
       for (let i = msgs.length - 1; i >= 0; i--) {
-        if (msgs[i].role === "user" && msgs[i].content) {
+        const candidate = msgs[i].rawPrompt || msgs[i].content;
+        if (msgs[i].role === "user" && candidate) {
           e.preventDefault();
-          const prev = msgs[i].content;
-          setInputText(prev, "manual");
+          setInputText(candidate, "manual");
           requestAnimationFrame(() => {
-            textareaRef.current?.setSelectionRange(prev.length, prev.length);
+            textareaRef.current?.setSelectionRange(candidate.length, candidate.length);
           });
           break;
         }
@@ -398,20 +460,6 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
       if (!isGenerating && canSend) {
         onSend();
       }
-    }
-  };
-
-  const handleAttachClipboardImage = async () => {
-    if (!clipboardHintHash) return;
-    try {
-      const dataUrl = await invoke<string>("get_clipboard_image_data_url");
-      if (dataUrl) {
-        addAttachedImage(dataUrl);
-      }
-    } catch {
-      // ignore
-    } finally {
-      dismissClipboardHint(clipboardHintHash);
     }
   };
 
@@ -437,14 +485,13 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
   };
 
   const handleNewChat = () => {
+    cancelActiveGenerationIfRunning();
     createNewSession();
     invoke("gemini_new_chat").catch(() => {});
   };
 
   const handleStop = () => {
-    invoke("gemini_stop_generation").catch(() => {});
-    invoke("set_gemini_generating_state", { generating: false }).catch(() => {});
-    useCompanionStore.getState().stopGeneratingLocal();
+    cancelActiveGenerationIfRunning();
   };
 
   const handleFilePickerChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -454,7 +501,7 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
     }
   };
 
-  const needsLoginBanner = !authState.loggedIn && !authState.hasGuestComposer;
+  const needsLoginBanner = !loggedIn && !hasGuestComposer;
   const showExpandEditorBtn =
     expandedComposer || inputText.length > 56 || inputText.includes("\n");
   const canSendNow =
@@ -479,38 +526,22 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
       {needsLoginBanner && (
         <div
           className="context-banner"
+          role="button"
+          tabIndex={0}
+          data-no-drag="true"
           onClick={() => invoke("gemini_set_login_window_visible", { visible: true })}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              invoke("gemini_set_login_window_visible", { visible: true });
+            }
+          }}
         >
           <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
             <LogIn size={12} />
             点击登录 Google 账号以连接 Gemini
           </span>
           <strong>登录 →</strong>
-        </div>
-      )}
-
-      {clipboardHintHash && (
-        <div className="context-banner" onClick={handleAttachClipboardImage}>
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-            <Paperclip size={12} />
-            附带剪贴板截图
-          </span>
-          <button
-            type="button"
-            style={{
-              border: "none",
-              background: "transparent",
-              cursor: "pointer",
-              color: "inherit",
-              fontSize: 11,
-            }}
-            onClick={(e) => {
-              e.stopPropagation();
-              dismissClipboardHint(clipboardHintHash);
-            }}
-          >
-            忽略
-          </button>
         </div>
       )}
 
@@ -615,7 +646,7 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
             quotedText
               ? "针对引用片段追问，Enter 发送..."
               : isNotebookSession
-              ? `在「${currentSession?.title || "Notebook"}」中提问...`
+              ? `在「${currentSessionTitle || "Notebook"}」中提问...`
               : attachedImages.length > 0 || attachedFiles.length > 0
               ? "补充要求或直接 Enter 发送..."
               : "输入问题、敲 / 调模板、或拖入文件..."
@@ -675,7 +706,7 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
           <button
             type="button"
             className="pill-btn"
-            title={`区域截图编辑后发送 (${settings.captureHotkey})`}
+            title={`区域截图编辑后发送 (${captureHotkey})`}
             onClick={onStartScreenshot}
           >
             <Camera size={12.5} />
@@ -763,12 +794,33 @@ export const TwoRowBar: React.FC<TwoRowBarProps> = ({
           <button
             type="button"
             className={`icon-btn ${activeDrawer === "settings" ? "active" : ""}`}
-            title="设置参数与指令模板"
+            style={{ position: "relative" }}
+            title={
+              hasHotkeyConflict
+                ? "检测到全局快捷键冲突 · 点击打开设置调整"
+                : "设置参数与指令模板"
+            }
             onClick={() =>
               setActiveDrawer(activeDrawer === "settings" ? "none" : "settings")
             }
           >
             <Settings size={13.5} />
+            {hasHotkeyConflict && (
+              <span
+                aria-hidden="true"
+                style={{
+                  position: "absolute",
+                  top: 2,
+                  right: 2,
+                  width: 6.5,
+                  height: 6.5,
+                  borderRadius: "999px",
+                  background: "var(--md-danger)",
+                  boxShadow: "0 0 0 1.5px var(--md-bg-surface)",
+                  pointerEvents: "none",
+                }}
+              />
+            )}
           </button>
         </div>
       </div>

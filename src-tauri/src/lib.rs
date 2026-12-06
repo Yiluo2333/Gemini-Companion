@@ -6,19 +6,18 @@ mod windows;
 
 use capture::CapturedScreenData;
 use clipboard::{
-    copy_image_data_url_to_clipboard_internal, grab_selected_screen_text, inspect_clipboard_image,
-    read_clipboard_image_data_url, read_clipboard_text, save_image_data_url_dialog,
-    save_text_file_dialog, ClipboardImageStatus,
+    copy_image_data_url_to_clipboard_internal, copy_plain_text_to_clipboard_internal,
+    grab_selected_screen_text, inspect_clipboard_image, read_clipboard_image_data_url,
+    read_clipboard_text, save_image_data_url_dialog, save_text_file_dialog, ClipboardImageStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
 use std::time::Duration;
 use tauri::{
-    ipc::CapabilityBuilder,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager,
+    AppHandle, Emitter, Listener, Manager,
 };
 use tauri_plugin_autostart::MacosLauncher;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
@@ -54,6 +53,23 @@ struct AuthRequiredStreamEvent {
     #[serde(rename = "type")]
     event_type: &'static str,
     message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiAuthStatePayload {
+    ready: bool,
+    logged_in: bool,
+    has_guest_composer: bool,
+    current_model: String,
+    is_notebook_mode: bool,
+    url: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HotkeyTogglePayload {
+    was_hidden: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -256,12 +272,11 @@ fn prepare_star_expand(
         bar_height_logical,
         preferred_drawer_height_logical,
     )?;
-    let clip = inspect_clipboard_image();
     Ok(StarExpandPrepPayload {
         expand_direction,
         expand_horizontal,
-        has_image: clip.has_image,
-        hash: clip.hash,
+        has_image: false,
+        hash: String::new(),
     })
 }
 
@@ -408,6 +423,11 @@ fn cancel_screenshot(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 fn copy_image_data_url_to_clipboard(image_data_url: String) -> Result<(), String> {
     copy_image_data_url_to_clipboard_internal(&image_data_url)
+}
+
+#[tauri::command]
+fn copy_plain_text_to_clipboard(text: String) -> Result<(), String> {
+    copy_plain_text_to_clipboard_internal(&text)
 }
 
 #[cfg(windows)]
@@ -558,6 +578,17 @@ fn ask_pin_image(app: AppHandle, pin_id: String) -> Result<(), String> {
     };
 
     touch_and_wake_gemini_web(&app);
+    let is_expanded = app
+        .try_state::<AppState>()
+        .and_then(|st| st.is_expanded.lock().ok().map(|g| *g))
+        .unwrap_or(false);
+    if !is_expanded {
+        let star_logical = app
+            .try_state::<AppState>()
+            .and_then(|st| st.star_box_logical.lock().ok().map(|g| *g))
+            .unwrap_or(56.0);
+        let _ = prepare_star_expand_internal(&app, star_logical, None, None);
+    }
     if let Some(comp) = app.get_webview_window("companion") {
         let _ = comp.show();
         let _ = comp.set_focus();
@@ -623,6 +654,45 @@ fn gemini_reload_session(app: AppHandle, logout: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn is_allowed_gemini_session_url(raw: &str) -> Result<tauri::Url, String> {
+    let parsed =
+        tauri::Url::parse(raw.trim()).map_err(|_| "Unsupported Gemini session URL".to_string())?;
+    if parsed.scheme() != "https" {
+        return Err("Only https:// Gemini session URLs are allowed".to_string());
+    }
+    let host = parsed
+        .host_str()
+        .unwrap_or("")
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let allowed = host == "gemini.google.com"
+        || host.ends_with(".gemini.google.com")
+        || host == "notebook.google.com"
+        || host.ends_with(".notebook.google.com")
+        || host == "notebooklm.google.com"
+        || host.ends_with(".notebooklm.google.com");
+    if !allowed {
+        return Err("Blocked untrusted host for Gemini session window".to_string());
+    }
+    Ok(parsed)
+}
+
+fn is_unbridged_auth_or_error_url(cur_url: &tauri::Url) -> bool {
+    let full = cur_url.as_str().to_ascii_lowercase();
+    if full.starts_with("chrome-error://") || cur_url.scheme().eq_ignore_ascii_case("chrome-error")
+    {
+        return true;
+    }
+    let host = cur_url.host_str().unwrap_or("").to_ascii_lowercase();
+    let path = cur_url.path().to_ascii_lowercase();
+    host.contains("accounts.google.")
+        || host.contains("consent.google.")
+        || host.contains("gds.google.")
+        || host.contains("myaccount.google.")
+        || path == "/sorry"
+        || path.starts_with("/sorry/")
+}
+
 #[tauri::command]
 fn gemini_send_prompt(app: AppHandle, payload_json: String) -> Result<(), String> {
     touch_and_wake_gemini_web(&app);
@@ -639,15 +709,42 @@ fn gemini_send_prompt(app: AppHandle, payload_json: String) -> Result<(), String
         .ok_or_else(|| "Gemini web session window missing".to_string())?;
 
     if let Ok(cur_url) = win.url() {
-        let host = cur_url.host_str().unwrap_or("").to_ascii_lowercase();
-        if host.contains("accounts.google.") || host.contains("consent.google.") {
+        if is_unbridged_auth_or_error_url(&cur_url) {
+            let _ = app.emit(
+                "gemini-auth-state",
+                GeminiAuthStatePayload {
+                    ready: true,
+                    logged_in: false,
+                    has_guest_composer: false,
+                    current_model: String::new(),
+                    is_notebook_mode: false,
+                    url: cur_url.to_string(),
+                },
+            );
+            let state = app.state::<AppState>();
+            state.gemini_is_generating.store(false, Ordering::SeqCst);
+            state.gemini_window_visible.store(true, Ordering::SeqCst);
+            let _ = win.show();
+            let _ = win.unminimize();
+            let _ = win.set_focus();
+            let _ = app.emit("gemini-login-window-visibility", true);
             if !req_id.is_empty() {
+                let is_net_err = cur_url
+                    .as_str()
+                    .to_ascii_lowercase()
+                    .starts_with("chrome-error://")
+                    || cur_url.scheme().eq_ignore_ascii_case("chrome-error");
+                let msg = if is_net_err {
+                    "网页连接异常，请在弹出的会话窗口中检查网络并刷新重试。".to_string()
+                } else {
+                    "请先在弹出的网页窗口中登录或完成 Google 账号验证。".to_string()
+                };
                 let _ = app.emit(
                     "gemini-stream-event",
                     AuthRequiredStreamEvent {
                         request_id: req_id,
                         event_type: "auth-required",
-                        message: "请先在弹出的网页窗口中登录 Google 账号。".to_string(),
+                        message: msg,
                     },
                 );
             }
@@ -739,13 +836,10 @@ fn gemini_open_workspace_item(app: AppHandle, item_json: String) -> Result<(), S
 
 #[tauri::command]
 fn gemini_open_url(app: AppHandle, url: String) -> Result<(), String> {
+    let validated = is_allowed_gemini_session_url(&url)?;
     touch_and_wake_gemini_web(&app);
-    let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-        return Err("Unsupported Gemini session URL".into());
-    }
     if let Some(win) = app.get_webview_window("gemini-web") {
-        let escaped = serde_json::to_string(trimmed).map_err(|e| e.to_string())?;
+        let escaped = serde_json::to_string(validated.as_str()).map_err(|e| e.to_string())?;
         let js = format!(
             "if (window.__GEMINI_COMPANION_BRIDGE__?.openUrl) {{ window.__GEMINI_COMPANION_BRIDGE__.openUrl({escaped}); }} else {{ window.location.href = {escaped}; }}"
         );
@@ -796,6 +890,22 @@ fn set_gemini_generating_state(app: AppHandle, generating: bool) -> Result<(), S
 fn gemini_probe_status(app: AppHandle) -> Result<(), String> {
     touch_and_wake_gemini_web(&app);
     if let Some(win) = app.get_webview_window("gemini-web") {
+        if let Ok(cur_url) = win.url() {
+            if is_unbridged_auth_or_error_url(&cur_url) {
+                let _ = app.emit(
+                    "gemini-auth-state",
+                    GeminiAuthStatePayload {
+                        ready: true,
+                        logged_in: false,
+                        has_guest_composer: false,
+                        current_model: String::new(),
+                        is_notebook_mode: false,
+                        url: cur_url.to_string(),
+                    },
+                );
+                return Ok(());
+            }
+        }
         let _ = win.eval("window.__GEMINI_COMPANION_BRIDGE__?.reportStatus();");
     }
     Ok(())
@@ -1015,9 +1125,10 @@ fn bind_shortcuts(
                 let _ = hide_selection_popover_internal(&app_handle);
                 touch_and_wake_gemini_web(&app_handle);
                 if let Some(comp) = app_handle.get_webview_window("companion") {
+                    let was_hidden = !comp.is_visible().unwrap_or(false);
                     let _ = comp.show();
                     let _ = comp.set_focus();
-                    let _ = comp.emit("hotkey-toggle-companion", ());
+                    let _ = comp.emit("hotkey-toggle-companion", HotkeyTogglePayload { was_hidden });
                 }
             }
         }) {
@@ -1087,7 +1198,7 @@ fn bind_shortcuts(
             if event.state == ShortcutState::Pressed {
                 let h = app_handle.clone();
                 std::thread::spawn(move || {
-                    let Some(grabbed) = grab_selected_screen_text() else {
+                    let Some(grabbed) = grab_selected_screen_text(&h) else {
                         return;
                     };
                     if grabbed.trim().is_empty() {
@@ -1157,9 +1268,10 @@ fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
             "toggle" => {
                 touch_and_wake_gemini_web(app);
                 if let Some(comp) = app.get_webview_window("companion") {
+                    let was_hidden = !comp.is_visible().unwrap_or(false);
                     let _ = comp.show();
                     let _ = comp.set_focus();
-                    let _ = comp.emit("hotkey-toggle-companion", ());
+                    let _ = comp.emit("hotkey-toggle-companion", HotkeyTogglePayload { was_hidden });
                 }
             }
             "capture" => {
@@ -1232,9 +1344,10 @@ fn setup_system_tray(app: &AppHandle) -> tauri::Result<()> {
                 let app = tray.app_handle();
                 touch_and_wake_gemini_web(app);
                 if let Some(comp) = app.get_webview_window("companion") {
+                    let was_hidden = !comp.is_visible().unwrap_or(false);
                     let _ = comp.show();
                     let _ = comp.set_focus();
-                    let _ = comp.emit("hotkey-toggle-companion", ());
+                    let _ = comp.emit("hotkey-toggle-companion", HotkeyTogglePayload { was_hidden });
                 }
             }
         });
@@ -1325,6 +1438,7 @@ fn spawn_single_instance_wakeup_listener(app: AppHandle, wakeup_event_raw: isize
 
             touch_and_wake_gemini_web(&app);
             if let Some(comp) = app.get_webview_window("companion") {
+                let was_hidden = !comp.is_visible().unwrap_or(false);
                 let _ = comp.show();
                 let _ = comp.unminimize();
                 if let Ok(raw_hwnd) = comp.hwnd() {
@@ -1340,8 +1454,8 @@ fn spawn_single_instance_wakeup_listener(app: AppHandle, wakeup_event_raw: isize
                     .try_state::<AppState>()
                     .and_then(|st| st.is_expanded.lock().ok().map(|g| *g))
                     .unwrap_or(false);
-                if !is_expanded {
-                    let _ = comp.emit("hotkey-toggle-companion", ());
+                if !is_expanded || was_hidden {
+                    let _ = comp.emit("hotkey-toggle-companion", HotkeyTogglePayload { was_hidden });
                 }
             }
         }
@@ -1366,23 +1480,41 @@ pub fn run() {
             Some(vec![]),
         ))
         .setup(move |app| {
-            let _ = app.add_capability(
-                CapabilityBuilder::new("overlay-runtime-caps")
-                    .windows(["companion", "capture", "selection-popover", "pin*"])
-                    .permission("core:default")
-                    .permission("core:event:default")
-                    .permission("core:event:allow-emit")
-                    .permission("core:event:allow-listen")
-                    .permission("core:window:default")
-                    .permission("core:window:allow-start-dragging")
-                    .permission("core:window:allow-set-size")
-                    .permission("core:window:allow-set-position")
-                    .permission("core:window:allow-show")
-                    .permission("core:window:allow-hide")
-                    .permission("core:window:allow-set-focus")
-                    .permission("core:window:allow-close"),
-            );
             let handle = app.handle().clone();
+
+            let handle_for_stash = handle.clone();
+            app.listen("gemini-stash-pending-nav", move |event| {
+                let payload_str = event.payload();
+                if serde_json::from_str::<serde_json::Value>(payload_str).is_ok() {
+                    if let Some(st) = handle_for_stash.try_state::<AppState>() {
+                        if let Ok(mut guard) = st.pending_bridge_nav.lock() {
+                            *guard = Some((now_epoch_ms(), payload_str.to_string()));
+                        }
+                    }
+                }
+            });
+
+            let handle_for_ready = handle.clone();
+            app.listen("gemini-bridge-ready", move |_event| {
+                let pending = handle_for_ready.try_state::<AppState>().and_then(|st| {
+                    st.pending_bridge_nav
+                        .lock()
+                        .ok()
+                        .and_then(|mut guard| guard.take())
+                });
+                if let Some((ts, raw_json)) = pending {
+                    if now_epoch_ms().saturating_sub(ts) < 60_000 {
+                        if let Some(gemini_win) = handle_for_ready.get_webview_window("gemini-web")
+                        {
+                            let _ = gemini_win.eval(&format!(
+                                "window.__GEMINI_COMPANION_BRIDGE__?.resumePendingNav({});",
+                                raw_json
+                            ));
+                        }
+                    }
+                }
+            });
+
             let saved_hotkeys = load_runtime_hotkeys_config(&handle);
             if let Some(st) = handle.try_state::<AppState>() {
                 st.selection_popover_enabled
@@ -1424,6 +1556,7 @@ pub fn run() {
             finish_screenshot,
             cancel_screenshot,
             copy_image_data_url_to_clipboard,
+            copy_plain_text_to_clipboard,
             save_image_data_url,
             save_text_file,
             ocr_image_data_url,

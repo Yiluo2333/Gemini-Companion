@@ -1,4 +1,10 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -108,6 +114,29 @@ const HANDLE_CURSORS: Record<HandleDir, React.CSSProperties["cursor"]> = {
   w: "ew-resize",
 };
 
+function syncOverlayThemeFromSettings() {
+  try {
+    const raw = localStorage.getItem("gemini_companion_settings_v2");
+    const parsed = raw
+      ? (JSON.parse(raw) as {
+          theme?: string;
+          state?: { settings?: { theme?: string } };
+        })
+      : null;
+    const pref = parsed?.theme || parsed?.state?.settings?.theme || "system";
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const resolved =
+      pref === "dark" || pref === "light" ? pref : mq.matches ? "dark" : "light";
+    document.documentElement.setAttribute("data-theme", resolved);
+  } catch {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    document.documentElement.setAttribute(
+      "data-theme",
+      mq.matches ? "dark" : "light"
+    );
+  }
+}
+
 function normalizeRect(x1: number, y1: number, x2: number, y2: number): Rect {
   const x = Math.min(x1, x2);
   const y = Math.min(y1, y2);
@@ -191,7 +220,19 @@ export const CaptureApp: React.FC = () => {
   const bgImgRef = useRef<HTMLImageElement | null>(null);
   const mosaicCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const toolbarRef = useRef<HTMLDivElement | null>(null);
+  const ocrCardRef = useRef<HTMLDivElement | null>(null);
   const pendingRevealRef = useRef<boolean>(false);
+  const screenMetaRef = useRef<{
+    monitorX: number;
+    monitorY: number;
+    scaleFactor: number;
+    quickSend: boolean;
+  }>({
+    monitorX: 0,
+    monitorY: 0,
+    scaleFactor: 1,
+    quickSend: false,
+  });
 
   const [ready, setReady] = useState(false);
   const [windowRects, setWindowRects] = useState<WindowRect[]>([]);
@@ -220,6 +261,11 @@ export const CaptureApp: React.FC = () => {
   const textInputRef = useRef<HTMLInputElement | null>(null);
 
   const [ocrState, setOcrState] = useState<OcrCardState | null>(null);
+  const [toolbarDims, setToolbarDims] = useState<{ w: number; h: number }>({
+    w: 696,
+    h: 42,
+  });
+  const [ocrCardHeight, setOcrCardHeight] = useState<number>(230);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -261,6 +307,12 @@ export const CaptureApp: React.FC = () => {
     draftActionRef.current = null;
     dragRef.current = null;
     textDraftRef.current = null;
+    screenMetaRef.current = {
+      monitorX: 0,
+      monitorY: 0,
+      scaleFactor: 1,
+      quickSend: false,
+    };
 
     setReady(false);
     setWindowRects([]);
@@ -292,6 +344,16 @@ export const CaptureApp: React.FC = () => {
       const data = await invoke<ScreenPayload | null>("get_latest_screenshot");
       if (!data || !data.imageDataUrl) return;
 
+      screenMetaRef.current = {
+        monitorX: Number.isFinite(data.monitorX) ? data.monitorX : 0,
+        monitorY: Number.isFinite(data.monitorY) ? data.monitorY : 0,
+        scaleFactor:
+          Number.isFinite(data.scaleFactor) && data.scaleFactor > 0
+            ? data.scaleFactor
+            : window.devicePixelRatio || 1,
+        quickSend: Boolean(data.quickSend),
+      };
+
       const capturedWindows = Array.isArray(data.windowRects) ? data.windowRects : [];
       setWindowRects(capturedWindows);
 
@@ -299,8 +361,13 @@ export const CaptureApp: React.FC = () => {
       img.onload = () => {
         bgImgRef.current = img;
 
-        // Build fast pre-pixelated mosaic canvas at native resolution
-        const blockFactor = 16;
+        // Build compact downsampled mosaic source scaled for HiDPI (drawn directly with imageSmoothingEnabled = false)
+        const vw = window.innerWidth;
+        const ratioX =
+          vw > 0
+            ? img.naturalWidth / vw
+            : screenMetaRef.current.scaleFactor || window.devicePixelRatio || 1;
+        const blockFactor = Math.max(12, Math.round(14 * ratioX));
         const smallW = Math.max(1, Math.floor(img.naturalWidth / blockFactor));
         const smallH = Math.max(1, Math.floor(img.naturalHeight / blockFactor));
 
@@ -312,19 +379,7 @@ export const CaptureApp: React.FC = () => {
           tctx.drawImage(img, 0, 0, smallW, smallH);
         }
 
-        const mos = document.createElement("canvas");
-        mos.width = img.naturalWidth;
-        mos.height = img.naturalHeight;
-        const mctx = mos.getContext("2d");
-        if (mctx) {
-          mctx.imageSmoothingEnabled = false;
-          mctx.drawImage(tiny, 0, 0, smallW, smallH, 0, 0, mos.width, mos.height);
-        }
-        // Free tiny helper buffer immediately
-        tiny.width = 0;
-        tiny.height = 0;
-
-        mosaicCanvasRef.current = mos;
+        mosaicCanvasRef.current = tiny;
         pendingRevealRef.current = true;
         setReady(true);
       };
@@ -335,13 +390,22 @@ export const CaptureApp: React.FC = () => {
   }, []);
 
   useEffect(() => {
+    syncOverlayThemeFromSettings();
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onThemeChange = () => syncOverlayThemeFromSettings();
+    mq.addEventListener("change", onThemeChange);
+    window.addEventListener("storage", onThemeChange);
+
     loadLatestCapture();
     const unlistenPromise = listen("capture-session-started", () => {
+      syncOverlayThemeFromSettings();
       loadLatestCapture();
     });
     const onResize = () => setViewportTick((n) => n + 1);
     window.addEventListener("resize", onResize);
     return () => {
+      mq.removeEventListener("change", onThemeChange);
+      window.removeEventListener("storage", onThemeChange);
       unlistenPromise.then((un) => un());
       window.removeEventListener("resize", onResize);
       if (toastTimerRef.current !== null) {
@@ -398,8 +462,9 @@ export const CaptureApp: React.FC = () => {
     ) => {
       if (act.type === "mosaic") {
         const mos = mosaicCanvasRef.current;
+        const img = bgImgRef.current;
         const pts = act.points || [];
-        if (!mos || pts.length === 0) return;
+        if (!mos || !img || pts.length === 0) return;
 
         const r = act.strokeWidth <= 2 ? 10 : act.strokeWidth <= 4 ? 15 : 22;
         ctx.save();
@@ -409,6 +474,7 @@ export const CaptureApp: React.FC = () => {
           ctx.arc(pts[i].x, pts[i].y, r, 0, Math.PI * 2);
         }
         ctx.clip();
+        ctx.imageSmoothingEnabled = false;
         ctx.drawImage(
           mos,
           0,
@@ -417,8 +483,8 @@ export const CaptureApp: React.FC = () => {
           mos.height,
           0,
           0,
-          mos.width / ratioX,
-          mos.height / ratioY
+          img.naturalWidth / ratioX,
+          img.naturalHeight / ratioY
         );
         ctx.restore();
         return;
@@ -781,28 +847,43 @@ export const CaptureApp: React.FC = () => {
   }, [flushPendingTextToActions, exportCroppedPng, releaseCaptureResources, showToast]);
 
   const handlePinImage = useCallback(async () => {
-    if (!selection || selection.w < 4 || selection.h < 4) return;
+    const img = bgImgRef.current;
+    if (!img || !selection || selection.w < 4 || selection.h < 4) return;
+    const vw = window.innerWidth || 1;
+    const vh = window.innerHeight || 1;
+    const ratioX = img.naturalWidth / vw;
+    const ratioY = img.naturalHeight / vh;
+    const { monitorX, monitorY } = screenMetaRef.current;
+    const physX = monitorX + Math.round(selection.x * ratioX);
+    const physY = monitorY + Math.round(selection.y * ratioY);
     const width = Math.round(selection.w);
     const height = Math.round(selection.h);
+
     const effectiveActions = flushPendingTextToActions();
     const imageDataUrl = exportCroppedPng(effectiveActions);
     if (!imageDataUrl) return;
 
-    releaseCaptureResources();
     try {
       await invoke("create_pin_window", {
         imageDataUrl,
         width,
         height,
-        x: null,
-        y: null,
+        x: physX,
+        y: physY,
       });
+      releaseCaptureResources();
       await getCurrentWindow().hide().catch(() => {});
     } catch (err) {
       console.error("Failed to create pin window:", err);
-      await invoke("cancel_screenshot").catch(() => {});
+      showToast("创建贴图失败");
     }
-  }, [selection, flushPendingTextToActions, exportCroppedPng, releaseCaptureResources]);
+  }, [
+    selection,
+    flushPendingTextToActions,
+    exportCroppedPng,
+    releaseCaptureResources,
+    showToast,
+  ]);
 
   const handleExtractText = useCallback(async () => {
     const effectiveActions = flushPendingTextToActions();
@@ -847,7 +928,11 @@ export const CaptureApp: React.FC = () => {
   const handleCopyOcrText = useCallback(async () => {
     if (!ocrState || !ocrState.text) return;
     try {
-      await navigator.clipboard.writeText(ocrState.text);
+      try {
+        await invoke("copy_plain_text_to_clipboard", { text: ocrState.text });
+      } catch {
+        await navigator.clipboard.writeText(ocrState.text);
+      }
       setOcrState((prev) => (prev ? { ...prev, copied: true } : null));
       window.setTimeout(() => {
         setOcrState((prev) => (prev ? { ...prev, copied: false } : null));
@@ -895,9 +980,18 @@ export const CaptureApp: React.FC = () => {
           e.preventDefault();
           handleSaveImage();
         }
-      } else if (e.key === "Enter" && selection && selection.w >= 6) {
+      } else if (
+        e.key === "Enter" &&
+        selection &&
+        selection.w >= 6 &&
+        selection.h >= 6
+      ) {
         e.preventDefault();
-        handleComplete("fill");
+        if (e.ctrlKey || e.metaKey || screenMetaRef.current.quickSend) {
+          handleComplete("send");
+        } else {
+          handleComplete("fill");
+        }
       }
     };
 
@@ -1020,7 +1114,18 @@ export const CaptureApp: React.FC = () => {
         }
 
         if (activeTool === "text") {
-          const nextDraft = { x, y, value: "" };
+          const vw = window.innerWidth || 800;
+          const vh = window.innerHeight || 600;
+          const draftFontPx = strokeWidth <= 2 ? 15 : strokeWidth <= 4 ? 18 : 23;
+          const clampedX = Math.max(
+            Math.max(10, selection.x + 2),
+            Math.min(x, Math.max(10, vw - 140))
+          );
+          const clampedY = Math.max(
+            Math.max(10, selection.y + 2),
+            Math.min(y, Math.max(10, vh - (draftFontPx + 16)))
+          );
+          const nextDraft = { x: clampedX, y: clampedY, value: "" };
           textDraftRef.current = nextDraft;
           setTextDraft(nextDraft);
           window.setTimeout(() => textInputRef.current?.focus(), 20);
@@ -1224,19 +1329,70 @@ export const CaptureApp: React.FC = () => {
     setActiveTool((prev) => (prev === tool ? "none" : tool));
   };
 
+  useLayoutEffect(() => {
+    if (!selection || isDraggingSelection || !toolbarRef.current) return;
+    const el = toolbarRef.current;
+    const measure = () => {
+      const rect = el.getBoundingClientRect();
+      const w = Math.ceil(rect.width);
+      const h = Math.ceil(rect.height);
+      if (w > 0 && h > 0) {
+        setToolbarDims((prev) =>
+          prev.w === w && prev.h === h ? prev : { w, h }
+        );
+      }
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [selection, isDraggingSelection, activeTool, viewportTick]);
+
+  useLayoutEffect(() => {
+    if (!ocrState || !ocrCardRef.current) return;
+    const el = ocrCardRef.current;
+    const measure = () => {
+      const h = Math.ceil(el.getBoundingClientRect().height);
+      if (h > 0) {
+        setOcrCardHeight((prev) => (prev === h ? prev : h));
+      }
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [ocrState, viewportTick]);
+
   // Compute toolbar floating position & subbar direction near selection
   const getToolbarLayout = (): {
     style: React.CSSProperties;
     subAbove: boolean;
+    left: number;
+    top: number;
+    width: number;
+    height: number;
   } => {
     if (!selection) {
-      return { style: { display: "none" }, subAbove: false };
+      return {
+        style: { display: "none" },
+        subAbove: false,
+        left: 0,
+        top: 0,
+        width: 0,
+        height: 0,
+      };
     }
     const hasSubbar = activeTool !== "none";
-    const measuredW = toolbarRef.current?.offsetWidth || 640;
-    const stackH = hasSubbar ? 84 : 42;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
+    const vw = window.innerWidth || 800;
+    const vh = window.innerHeight || 600;
+    const liveRect = toolbarRef.current?.getBoundingClientRect();
+    const measuredW = Math.min(
+      Math.max(120, vw - 24),
+      Math.ceil(liveRect?.width || 0) || toolbarDims.w || 696
+    );
+    const stackH =
+      Math.ceil(liveRect?.height || 0) ||
+      (hasSubbar ? Math.max(toolbarDims.h, 84) : toolbarDims.h || 42);
 
     let left = selection.x + selection.w - measuredW;
     left = Math.max(12, Math.min(left, vw - measuredW - 12));
@@ -1250,7 +1406,7 @@ export const CaptureApp: React.FC = () => {
         top = aboveTop;
         subAbove = true;
       } else {
-        top = Math.max(10, selection.y + selection.h - stackH - 12);
+        top = Math.max(10, Math.min(vh - stackH - 10, selection.y + selection.h - stackH - 12));
         subAbove = true;
       }
     }
@@ -1258,38 +1414,81 @@ export const CaptureApp: React.FC = () => {
     return {
       style: { left: `${left}px`, top: `${top}px` },
       subAbove,
+      left,
+      top,
+      width: measuredW,
+      height: stackH,
     };
   };
 
+  const toolbarLayout = getToolbarLayout();
+
   const getOcrCardStyle = (): React.CSSProperties => {
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
+    const vw = window.innerWidth || 800;
+    const vh = window.innerHeight || 600;
     const cardW = Math.min(380, vw - 24);
-    const cardH = 230;
+    const liveCardH = Math.ceil(
+      ocrCardRef.current?.getBoundingClientRect().height || 0
+    );
+    const cardH = Math.min(vh - 24, liveCardH || ocrCardHeight || 230);
 
     if (!selection) {
       return {
-        left: `${Math.round((vw - cardW) / 2)}px`,
-        top: `${Math.round((vh - cardH) / 2)}px`,
+        left: `${Math.max(12, Math.round((vw - cardW) / 2))}px`,
+        top: `${Math.max(12, Math.round((vh - cardH) / 2))}px`,
       };
     }
 
-    // Prefer right side of selection, else left, else centered overlapping bottom-right
+    // Prefer right side of selection, else left, else inside/near right edge
     let left = selection.x + selection.w + 12;
     if (left + cardW > vw - 12) {
       left = selection.x - cardW - 12;
     }
     if (left < 12) {
-      left = Math.max(12, Math.min(selection.x + selection.w - cardW, vw - cardW - 12));
+      left = Math.max(
+        12,
+        Math.min(selection.x + selection.w - cardW, vw - cardW - 12)
+      );
     }
 
-    const top = Math.max(16, Math.min(selection.y, vh - cardH - 64));
+    let top = Math.max(12, Math.min(selection.y, vh - cardH - 12));
+
+    // Avoid overlapping the floating toolbar if horizontally intersecting
+    if (toolbarLayout.width > 0 && !isDraggingSelection) {
+      const horizOverlap =
+        left < toolbarLayout.left + toolbarLayout.width + 8 &&
+        left + cardW > toolbarLayout.left - 8;
+      const vertOverlap =
+        top < toolbarLayout.top + toolbarLayout.height + 8 &&
+        top + cardH > toolbarLayout.top - 8;
+
+      if (horizOverlap && vertOverlap) {
+        const aboveToolbar = toolbarLayout.top - cardH - 10;
+        const belowToolbar = toolbarLayout.top + toolbarLayout.height + 10;
+        if (aboveToolbar >= 12) {
+          top = aboveToolbar;
+        } else if (belowToolbar + cardH <= vh - 12) {
+          top = belowToolbar;
+        } else {
+          top = Math.max(12, Math.min(top, vh - cardH - 12));
+        }
+      }
+    }
+
     return { left: `${Math.round(left)}px`, top: `${Math.round(top)}px` };
   };
 
-  const toolbarLayout = getToolbarLayout();
   const fontSizeForDraft =
     strokeWidth <= 2 ? 15 : strokeWidth <= 4 ? 18 : 23;
+  const viewportW = window.innerWidth || 800;
+  const viewportH = window.innerHeight || 600;
+  const draftInputLeft = textDraft
+    ? Math.max(4, Math.min(textDraft.x - 7.5, viewportW - 136))
+    : 0;
+  const draftInputTop = textDraft
+    ? Math.max(4, Math.min(textDraft.y - 3.5, viewportH - (fontSizeForDraft + 14)))
+    : 0;
+  const draftInputMaxWidth = Math.max(124, viewportW - draftInputLeft - 8);
 
   return (
     <div
@@ -1341,8 +1540,8 @@ export const CaptureApp: React.FC = () => {
           placeholder="输入批注文字..."
           style={{
             position: "fixed",
-            left: textDraft.x,
-            top: textDraft.y,
+            left: draftInputLeft,
+            top: draftInputTop,
             zIndex: 40,
             background: "rgba(0,0,0,0.68)",
             color: activeColor,
@@ -1353,6 +1552,7 @@ export const CaptureApp: React.FC = () => {
             fontWeight: 600,
             outline: "none",
             minWidth: 120,
+            maxWidth: draftInputMaxWidth,
           }}
         />
       )}
@@ -1360,6 +1560,7 @@ export const CaptureApp: React.FC = () => {
       {/* Inline Floating OCR Result Card (P2-3) */}
       {ocrState && (
         <div
+          ref={ocrCardRef}
           className="capture-ocr-card"
           style={getOcrCardStyle()}
           onPointerDown={(e) => e.stopPropagation()}
@@ -1577,7 +1778,7 @@ export const CaptureApp: React.FC = () => {
               <button
                 type="button"
                 className="cap-action-btn send"
-                title="直接将截图作为输入发送给 Gemini 立即解答"
+                title="直接将截图作为输入发送给 Gemini 立即解答 (Ctrl+Enter)"
                 onClick={() => handleComplete("send")}
               >
                 <Zap size={13.5} />

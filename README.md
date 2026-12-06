@@ -10,9 +10,16 @@
 
 | 安装包类型 | 文件名与直链下载 | 体积 | 适用场景说明 |
 | :--- | :--- | :--- | :--- |
-| **NSIS 安装包（推荐）** | [**`Gemini_Companion_0.1.0_x64-setup.exe`**](https://github.com/Yiluo2333/Gemini-Companion/releases/download/v0.1.0/Gemini_Companion_0.1.0_x64-setup.exe) | ~4.28 MB | 标准桌面安装向导，支持自定义安装路径、自动创建桌面与开始菜单快捷方式及一键卸载 |
-| **MSI 安装包** | [**`Gemini_Companion_0.1.0_x64_en-US.msi`**](https://github.com/Yiluo2333/Gemini-Companion/releases/download/v0.1.0/Gemini_Companion_0.1.0_x64_en-US.msi) | ~5.91 MB | Windows Installer 标准安装包，适合系统级部署与软件管理 |
-| **单文件便携版** | [**`gemini-companion.exe`**](https://github.com/Yiluo2333/Gemini-Companion/releases/download/v0.1.0/gemini-companion.exe) | ~15.80 MB | 免安装绿色单文件可执行程序，放入任意目录双击即可直接启动（需系统内置 WebView2 Runtime，Windows 11 默认自带） |
+| **NSIS 安装包（推荐）** | [**`Gemini_Companion_0.2.0_x64-setup.exe`**](https://github.com/Yiluo2333/Gemini-Companion/releases/download/v0.2.0/Gemini_Companion_0.2.0_x64-setup.exe) | ~2.88 MB | 标准桌面安装向导，支持自定义安装路径、自动创建桌面与开始菜单快捷方式及一键卸载 |
+| **MSI 安装包** | [**`Gemini_Companion_0.2.0_x64_en-US.msi`**](https://github.com/Yiluo2333/Gemini-Companion/releases/download/v0.2.0/Gemini_Companion_0.2.0_x64_en-US.msi) | ~4.02 MB | Windows Installer 标准安装包，适合系统级部署与软件管理 |
+| **单文件便携版** | [**`gemini-companion.exe`**](https://github.com/Yiluo2333/Gemini-Companion/releases/download/v0.2.0/gemini-companion.exe) | ~7.93 MB | 免安装绿色单文件可执行程序，放入任意目录双击即可直接启动（需系统内置 WebView2 Runtime，Windows 11 默认自带） |
+
+### v0.2.0 更新亮点
+
+- **按需路由分包与 LTO 体积瘦身**：四大窗口与功能抽屉全面切换 `React.lazy` 按需分包，剔除冗余旧版字体（仅保留 `.woff2`），并开启 Rust `lto = true` + `strip = true` 编译优化，大幅缩减安装包体积与轻量浮窗冷启动内存占用。
+- **异构多屏与高分屏（Mixed-DPI）精准校准**：增强跨显示器不同缩放比例下的 `WM_DPICHANGED` 二次窗口尺寸校准、多屏副任务栏识别、截图马赛克高分屏自适应，以及桌面贴图（Pin）物理坐标原位钉住与无损 HUD 交互。
+- **长推理 / Canvas / Deep Research 完整流式同步**：支持从 Monaco / CodeMirror 6 实例直接提取非虚拟化完整 Canvas 文档，增强 Deep Research、长思考（Thinking）与图片生成的流式保活，新增跨页导航状态暂存恢复与多 Google 账号 `/u/N/` 路由兼容。
+- **设置内一键检查更新与 GitHub Actions 自动构建**：设置面板新增版本检测与一键下载入口，仓库接入 GitHub Actions 持续集成（`ci.yml`）与 Tag 自动打包发布（`release.yml`）流水线。
 
 ### 首次启动与账号登录说明
 
@@ -111,8 +118,8 @@ npm run tauri build
 编译完成后，会在本地 `src-tauri/target/release/` 目录下生成以下三类产物（该目录已被 `.gitignore` 忽略，执行完构建命令后即在本地生成）：
 
 - **单文件可执行程序**：`src-tauri/target/release/gemini-companion.exe`
-- **NSIS 安装包**：`src-tauri/target/release/bundle/nsis/Gemini Companion_0.1.0_x64-setup.exe`
-- **MSI 安装包**：`src-tauri/target/release/bundle/msi/Gemini Companion_0.1.0_x64_en-US.msi`
+- **NSIS 安装包**：`src-tauri/target/release/bundle/nsis/Gemini Companion_0.2.0_x64-setup.exe`
+- **MSI 安装包**：`src-tauri/target/release/bundle/msi/Gemini Companion_0.2.0_x64_en-US.msi`
 
 ---
 
@@ -120,6 +127,7 @@ npm run tauri build
 
 ```text
 Gemini-Companion/
+├── .github/workflows/                  # GitHub Actions 持续集成 (ci.yml) 与自动发版 (release.yml)
 ├── src/                                # React 18 + TypeScript 前端界面源码
 │   ├── assets/                         # 四角星无底色图标等静态资源
 │   ├── components/

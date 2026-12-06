@@ -1,5 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { useShallow } from "zustand/react/shallow";
 import {
   BookOpen,
   Camera,
@@ -21,7 +22,10 @@ import {
   Sun,
   Zap,
 } from "lucide-react";
-import { useCompanionStore } from "../store/useCompanionStore";
+import {
+  cancelActiveGenerationIfRunning,
+  useCompanionStore,
+} from "../store/useCompanionStore";
 import { GeminiGemItem, GeminiModelOption, WebWorkspaceItem } from "../types";
 import { formatModelShortName, isSameModel } from "../utils/modelName";
 
@@ -55,12 +59,44 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     thinkingLevels,
     selectedThinkingLevel,
     setSelectedThinkingLevel,
-    settings,
+    theme,
+    wideMode,
+    edgeAutoHide,
+    captureHotkey,
+    toggleHotkey,
     updateSettings,
     loginWindowVisible,
     expandHorizontal,
     setLoadingWorkspace,
-  } = useCompanionStore();
+  } = useCompanionStore(
+    useShallow((s) => ({
+      isExpanded: s.isExpanded,
+      isPinned: s.isPinned,
+      setPinned: s.setPinned,
+      setExpanded: s.setExpanded,
+      setActiveDrawer: s.setActiveDrawer,
+      createNewSession: s.createNewSession,
+      webNotebooks: s.webNotebooks,
+      webGems: s.webGems,
+      activeGemTitle: s.activeGemTitle,
+      setActiveGemTitle: s.setActiveGemTitle,
+      availableModels: s.availableModels,
+      selectedModelBadge: s.selectedModelBadge,
+      setSelectedModelBadge: s.setSelectedModelBadge,
+      thinkingLevels: s.thinkingLevels,
+      selectedThinkingLevel: s.selectedThinkingLevel,
+      setSelectedThinkingLevel: s.setSelectedThinkingLevel,
+      theme: s.settings.theme,
+      wideMode: s.settings.wideMode,
+      edgeAutoHide: s.settings.edgeAutoHide,
+      captureHotkey: s.settings.captureHotkey,
+      toggleHotkey: s.settings.toggleHotkey,
+      updateSettings: s.updateSettings,
+      loginWindowVisible: s.loginWindowVisible,
+      expandHorizontal: s.expandHorizontal,
+      setLoadingWorkspace: s.setLoadingWorkspace,
+    }))
+  );
 
   const [subMenu, setSubMenu] = useState<"none" | "notebooks" | "gems" | "models">(
     "none"
@@ -72,6 +108,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   const subCardRef = useRef<HTMLDivElement | null>(null);
   const closeSubTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastDiscoverAtRef = useRef<number>(0);
+  const lastSidebarSyncAtRef = useRef<number>(0);
 
   const discoverModelsIfEmpty = () => {
     if (availableModels.length === 0) {
@@ -80,6 +117,14 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         lastDiscoverAtRef.current = now;
         invoke("gemini_discover_models").catch(() => {});
       }
+    }
+  };
+
+  const syncSidebarOnDemand = () => {
+    const now = Date.now();
+    if (now - lastSidebarSyncAtRef.current > 2500) {
+      lastSidebarSyncAtRef.current = now;
+      invoke("gemini_sync_sidebar").catch(() => {});
     }
   };
 
@@ -102,6 +147,11 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     btnEl: HTMLElement
   ) => {
     clearSubCloseTimer();
+    if (kind === "notebooks" || kind === "gems") {
+      syncSidebarOnDemand();
+    } else if (kind === "models") {
+      discoverModelsIfEmpty();
+    }
     const topOffset = Math.max(0, btnEl.offsetTop - 5);
     setSubAnchorTop(topOffset);
     setClampedSubTop(topOffset);
@@ -109,10 +159,6 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   };
 
   useEffect(() => {
-    invoke("gemini_sync_sidebar").catch(() => {});
-    if (availableModels.length === 0) {
-      discoverModelsIfEmpty();
-    }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.stopPropagation();
@@ -124,7 +170,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       window.removeEventListener("keydown", onKey);
       clearSubCloseTimer();
     };
-  }, [availableModels.length, onClose]);
+  }, [onClose]);
 
   useLayoutEffect(() => {
     if (subMenu === "none" || !cardRef.current || !subCardRef.current) return;
@@ -145,12 +191,13 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   ]);
 
   const isDark =
-    settings.theme === "dark" ||
-    (settings.theme === "system" &&
+    theme === "dark" ||
+    (theme === "system" &&
       window.matchMedia("(prefers-color-scheme: dark)").matches);
 
   const handleNewChat = () => {
     onClose();
+    cancelActiveGenerationIfRunning();
     createNewSession();
     setExpanded(true);
     invoke("gemini_new_chat").catch(() => {});
@@ -158,6 +205,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
 
   const handleOpenNotebook = (nb: WebWorkspaceItem) => {
     onClose();
+    cancelActiveGenerationIfRunning();
     setExpanded(true);
     setLoadingWorkspace(true);
     invoke("gemini_open_workspace_item", {
@@ -167,6 +215,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
 
   const handleOpenGem = (gem: GeminiGemItem) => {
     onClose();
+    cancelActiveGenerationIfRunning();
     createNewSession();
     setActiveGemTitle(gem.title);
     setExpanded(true);
@@ -194,7 +243,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   };
 
   const handleToggleEdgeHide = async () => {
-    const next = !settings.edgeAutoHide;
+    const next = !edgeAutoHide;
     updateSettings({ edgeAutoHide: next });
     onClose();
     if (!isExpanded) {
@@ -205,7 +254,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   };
 
   const handleToggleWideMode = () => {
-    const next = !settings.wideMode;
+    const next = !wideMode;
     updateSettings({ wideMode: next, customPanelSize: null });
     onClose();
     if (!isExpanded) {
@@ -269,7 +318,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
             <Camera size={13} />
             <span>区域截图提问</span>
           </span>
-          <span className="ctx-kbd">{settings.captureHotkey}</span>
+          <span className="ctx-kbd">{captureHotkey}</span>
         </button>
 
         <button
@@ -340,16 +389,8 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         <button
           type="button"
           className={`ctx-item ${subMenu === "models" ? "active" : ""}`}
-          onMouseEnter={(e) => {
-            if (availableModels.length === 0) {
-              discoverModelsIfEmpty();
-            }
-            openSubAtButton("models", e.currentTarget);
-          }}
+          onMouseEnter={(e) => openSubAtButton("models", e.currentTarget)}
           onClick={(e) => {
-            if (availableModels.length === 0) {
-              discoverModelsIfEmpty();
-            }
             if (subMenu === "models") {
               setSubMenu("none");
             } else {
@@ -392,10 +433,10 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           onClick={handleToggleWideMode}
         >
           <span className="ctx-item-left">
-            {settings.wideMode ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-            <span>{settings.wideMode ? "切回紧凑视图" : "切换宽屏阅读"}</span>
+            {wideMode ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
+            <span>{wideMode ? "切回紧凑视图" : "切换宽屏阅读"}</span>
           </span>
-          {settings.wideMode && <Check size={12} color="var(--md-primary)" />}
+          {wideMode && <Check size={12} color="var(--md-primary)" />}
         </button>
 
         <button
@@ -408,7 +449,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
             <Magnet size={13} />
             <span>贴边自动半隐藏</span>
           </span>
-          {settings.edgeAutoHide && <Check size={12} color="var(--md-primary)" />}
+          {edgeAutoHide && <Check size={12} color="var(--md-primary)" />}
         </button>
 
         <button
@@ -433,7 +474,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
             <EyeOff size={13} />
             <span>临时隐藏至托盘</span>
           </span>
-          <span className="ctx-kbd">{settings.toggleHotkey}</span>
+          <span className="ctx-kbd">{toggleHotkey}</span>
         </button>
 
         <div className="ctx-divider" />

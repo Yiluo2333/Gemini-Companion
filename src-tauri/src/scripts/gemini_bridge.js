@@ -1,23 +1,44 @@
 (function () {
   if (window !== window.top) return;
+  function isAllowedCompanionHost(hostname) {
+    if (!hostname || typeof hostname !== "string") return false;
+    const h = hostname.toLowerCase();
+    return (
+      h === "gemini.google.com" ||
+      h.endsWith(".gemini.google.com") ||
+      h === "notebook.google.com" ||
+      h.endsWith(".notebook.google.com") ||
+      h === "notebooklm.google.com" ||
+      h.endsWith(".notebooklm.google.com")
+    );
+  }
+
   const host = location.hostname;
-  const isGeminiHost = host.endsWith("gemini.google.com");
+  const isGeminiHost = host === "gemini.google.com" || host.endsWith(".gemini.google.com");
   const isNotebookHost =
-    host.endsWith("notebook.google.com") || host.endsWith("notebooklm.google.com");
+    host === "notebook.google.com" ||
+    host.endsWith(".notebook.google.com") ||
+    host === "notebooklm.google.com" ||
+    host.endsWith(".notebooklm.google.com");
   if (!isGeminiHost && !isNotebookHost) return;
   if (window.__GEMINI_COMPANION_BRIDGE__) return;
 
-  // Keep target="_blank" / window.open inside this same bridged WebView
+  // Keep target="_blank" / window.open inside this same bridged WebView when hostname matches
   const origOpen = window.open;
   window.open = function (url, target, features) {
-    if (
-      typeof url === "string" &&
-      (url.includes("gemini.google.com") ||
-        url.includes("notebook.google.com") ||
-        url.includes("notebooklm.google.com"))
-    ) {
-      location.href = url;
-      return window;
+    if (typeof url === "string" && url.trim()) {
+      try {
+        const parsed = new URL(url, location.origin);
+        if (
+          (parsed.protocol === "https:" || parsed.protocol === "http:") &&
+          isAllowedCompanionHost(parsed.hostname)
+        ) {
+          location.href = parsed.href;
+          return window;
+        }
+      } catch {
+        // fall through to origOpen
+      }
     }
     return origOpen ? origOpen.call(window, url, target, features) : null;
   };
@@ -66,14 +87,31 @@
     }
   }
 
+  function stripGoogleAccountPrefix(pathname) {
+    return String(pathname || "/").replace(/^\/u\/\d+(?=\/|$)/, "") || "/";
+  }
+
+  function getActiveAccountPrefix() {
+    const m = String(location.pathname || "").match(/^(\/u\/\d+)(?=\/|$)/);
+    return m ? m[1] : "";
+  }
+
+  function getGeminiAppHomeUrl() {
+    const prefix = getActiveAccountPrefix();
+    return `https://gemini.google.com${prefix}/app`;
+  }
+
   function normalizeComparableUrl(rawUrl) {
     if (!rawUrl || typeof rawUrl !== "string") return "";
     try {
       const u = new URL(rawUrl, location.origin);
-      const cleanPath = u.pathname.replace(/\/+$/, "") || "/";
+      const cleanPath = stripGoogleAccountPrefix(u.pathname).replace(/\/+$/, "") || "/";
       return `${u.origin}${cleanPath}`;
     } catch {
-      return rawUrl.trim().replace(/\/+$/, "");
+      return rawUrl
+        .trim()
+        .replace(/\/u\/\d+(?=\/|$)/, "")
+        .replace(/\/+$/, "");
     }
   }
 
@@ -160,45 +198,105 @@
     return extractLeafParts(el);
   }
 
-  function extractPureModelName(parts) {
+  const NON_MODEL_LABEL_RE =
+    /^(unlock\b|upgrade\b|get\s+gemini|try\s+gemini|gemini\s+advanced\b|google\s+one\b|learn\s+more|manage\b|temporary\s+chat|more\s+models|view\s+all|periodic\s+table|settings|help|activity|feedback|saved\s+info|extensions|public\s+links|new\s+chat|解锁|升级|了解详情|临时对话|更多模型|元素周期表|设置|帮助|反馈|发起新对话|新对话)/i;
+
+  function extractPureModelName(parts, itemEl) {
     if (!parts || parts.length === 0) return "";
-    const joined = parts.join(" ").replace(/\s+/g, " ").trim();
-    if (/^auto\b/i.test(parts[0]) || /^auto\b/i.test(joined)) {
+    const cleanedParts = parts
+      .map((p) => String(p || "").replace(/[🔒🔐]/g, "").replace(/\s+/g, " ").trim())
+      .filter(Boolean);
+    if (cleanedParts.length === 0) return "";
+
+    const first = cleanedParts[0];
+    if (NON_MODEL_LABEL_RE.test(first)) {
+      return "";
+    }
+
+    if (/^(auto|自动)$/i.test(first) || /^auto\b/i.test(first)) {
       return "Auto";
     }
-    // Match versioned model names like "4 Hydrogen", "4 Neon", "4 Carbon", "2.5 Flash", "2.5 Pro", "2.5 Flash-Lite"
-    const verMatch = joined.match(
-      /\b(\d+(?:\.\d+)?\s+(?:Hydrogen|Neon|Carbon|Flash(?:-Lite)?|Pro|Ultra|Thinking|Experimental)(?:\s+[A-Za-z0-9.-]+)?)\b/i
-    );
-    if (verMatch) {
-      return verMatch[1].trim();
+
+    // Candidate lines that can carry the model title (line 0, or line 1 when line 0 is a "Gemini" prefix)
+    const candidateLines =
+      /^gemini$/i.test(first) && cleanedParts.length >= 2
+        ? [cleanedParts[1], first]
+        : [first];
+
+    // 1. Match known versioned Gemini model names (e.g. "4 Hydrogen", "4 Neon", "4 Carbon", "2.5 Flash", "2.5 Pro", "2.5 Flash-Lite")
+    const verRe =
+      /\b(\d+(?:\.\d+)?\s+(?:Hydrogen|Neon|Carbon|Argon|Potassium|Flash(?:-Lite)?|Pro|Ultra|Nano|Thinking|Experimental)(?:\s+(?:Experimental|Preview|Thinking|Lite|\d+(?:-\d+)?))?)\b/i;
+    for (const line of candidateLines) {
+      if (NON_MODEL_LABEL_RE.test(line)) continue;
+      const m = line.match(verRe);
+      if (m) return m[1].trim();
     }
-    // Match future versioned Gemini models on individual lines (e.g. "4 Argon", "4 Potassium", "5 Nova")
-    for (const p of parts) {
-      const trimmed = p.trim();
-      if (/^\d+(?:\.\d+)?\s+[A-Z][A-Za-z0-9.-]{0,18}$/.test(trimmed)) {
-        return trimmed;
+
+    // 2. Match future versioned Gemini models on primary title lines (e.g. "4 Argon", "4 Potassium", "5 Nova")
+    for (const line of candidateLines) {
+      if (NON_MODEL_LABEL_RE.test(line)) continue;
+      if (/^\d+(?:\.\d+)?\s+[A-Z][A-Za-z0-9.-]{2,18}$/.test(line)) {
+        return line;
       }
     }
-    // Match standalone model codenames or localized labels
-    const codeMatch = joined.match(
-      /\b(Hydrogen|Neon|Carbon|Argon|Potassium|Deep\s+Research|Flash(?:-Lite)?|Pro|Ultra|Thinking)\b/i
-    );
-    if (codeMatch && parts.length >= 2) {
-      const candidate = parts.find((p) =>
-        new RegExp(`\\b${codeMatch[1]}\\b`, "i").test(p)
-      );
-      if (candidate && candidate.length <= 28) return candidate;
-      return codeMatch[1];
+
+    // 3. Match standalone model codenames or localized model labels on primary line
+    const standaloneRe =
+      /^(?:Gemini\s+)?(Hydrogen|Neon|Carbon|Argon|Potassium|Deep\s+Research|Flash(?:-Lite)?(?:\s+Thinking)?|Pro|Ultra|Thinking|Fast|快速|思考|进阶版|专业版)(?:\s+(?:Experimental|Preview|Lite))?$/i;
+    for (const line of candidateLines) {
+      const m = line.match(standaloneRe);
+      if (m) {
+        return line.replace(/^Gemini\s+/i, "").trim();
+      }
     }
+
+    // 4. Explicit menuitemradio inside model menu (supports localized model names without scraping random buttons)
     if (
-      parts.length >= 2 &&
-      parts[1].length <= 28 &&
-      !/adapts|efficient|balanced|thorough|日常|复杂|推理|最快/i.test(parts[1])
+      itemEl &&
+      typeof itemEl.getAttribute === "function" &&
+      itemEl.getAttribute("role") === "menuitemradio" &&
+      first.length <= 28 &&
+      !/^(low|medium|high|minimal|低|中|高)$/i.test(first) &&
+      !NON_MODEL_LABEL_RE.test(first)
     ) {
-      return parts[1];
+      return first;
     }
-    return parts[0].slice(0, 28);
+
+    return "";
+  }
+
+  function isElementVisible(el) {
+    if (!el) return false;
+    if (el.hidden) return false;
+    const style = el.style;
+    if (style && (style.display === "none" || style.visibility === "hidden")) {
+      return false;
+    }
+    if (el.offsetParent !== null && el.offsetParent !== undefined) {
+      return true;
+    }
+    if (typeof window.getComputedStyle === "function") {
+      try {
+        const cs = window.getComputedStyle(el);
+        if (cs && (cs.display === "none" || cs.visibility === "hidden")) return false;
+        if (typeof el.getClientRects === "function") {
+          const rects = el.getClientRects();
+          return Boolean(rects && rects.length > 0);
+        }
+        if (cs && cs.position === "fixed") return true;
+      } catch {
+        // ignore
+      }
+    }
+    if (typeof el.getClientRects === "function") {
+      try {
+        const rects = el.getClientRects();
+        if (rects && rects.length > 0) return true;
+      } catch {
+        // ignore
+      }
+    }
+    return el.offsetParent === undefined;
   }
 
   function findComposer() {
@@ -286,23 +384,141 @@
       'button[data-test-id*="stop" i]',
       'button mat-icon[fonticon="stop"]',
       'button mat-icon[data-mat-icon-name="stop"]',
+      'button gem-icon[fonticon="stop"]',
+      'button gem-icon[data-mat-icon-name="stop"]',
+      'button gem-icon[icon="stop"]',
       "chat-panel mat-spinner",
       "model-response mat-progress-spinner",
+      "model-response mat-spinner",
       'model-response [aria-label*="Loading" i]',
       'model-response [aria-label*="加载"]',
       'bard-avatar[aria-busy="true"]',
       "bard-avatar.thinking",
+      "bard-avatar.loading",
       "model-response mat-progress-bar",
       ".response-container-content .loading-spinner",
       'model-thoughts [aria-busy="true"]',
       'model-response [aria-busy="true"]',
       ".loading-dots",
       ".thinking-progress-indicator",
+      // Imagen shimmer / image generation progress loaders
+      "generated-image mat-progress-spinner",
+      "generated-image mat-progress-bar",
+      'generated-image [role="progressbar"]',
+      'generated-image [aria-busy="true"]',
+      "generated-image .loading",
+      "generated-image .shimmer",
+      "generated-image .image-loader",
+      "single-image .loading",
+      "single-image .shimmer",
+      ".generated-image-placeholder",
+      // Canvas / immersive-panel streaming progress indicators
+      "immersive-panel mat-progress-bar",
+      "immersive-panel mat-progress-spinner",
+      'immersive-panel [role="progressbar"]',
+      'immersive-panel [aria-busy="true"]',
+      "code-immersive-panel mat-progress-bar",
+      "document-immersive-panel mat-progress-bar",
+      "immersive-entry-chip mat-progress-spinner",
+      'immersive-entry-chip [role="progressbar"]',
+      // Deep Research progress indicators
+      "deep-research-panel mat-progress-bar",
+      "deep-research-panel mat-progress-spinner",
+      'deep-research-panel [role="progressbar"]',
+      '[data-test-id*="deep-research" i] [role="progressbar"]',
+      '[data-test-id*="deep-research" i] mat-progress-bar',
+      '[data-test-id*="deep-research" i] mat-progress-spinner',
+      'research-steps [aria-busy="true"]',
+      ".deep-research-progress",
+      ".research-in-progress",
     ];
     for (const sel of stopSelectors) {
       const els = document.querySelectorAll(sel);
       for (const el of els) {
-        if (el && el.offsetParent !== null) return true;
+        if (!el) continue;
+        if (typeof el.closest === "function" && el.closest("tts-control")) continue;
+        const target =
+          (typeof el.closest === "function" && el.closest("button")) || el;
+        if (isElementVisible(target)) return true;
+      }
+    }
+
+    // Check google-symbols / lumi-symbols / gem-icon stop ligatures inside composer / input area buttons
+    const symbolIcons = document.querySelectorAll(
+      "rich-textarea button .google-symbols, rich-textarea button .lumi-symbols, rich-textarea button gem-icon, .input-area-container button .google-symbols, .input-area-container button .lumi-symbols, .input-area-container button gem-icon, query-box button .google-symbols, query-box button mat-icon"
+    );
+    for (const icon of symbolIcons) {
+      const token = `${icon.getAttribute?.("data-mat-icon-name") || ""} ${
+        icon.getAttribute?.("fonticon") || ""
+      } ${icon.textContent || ""}`
+        .trim()
+        .toLowerCase();
+      if (/\b(stop|stop_circle)\b/.test(token)) {
+        const btn = typeof icon.closest === "function" ? icon.closest("button") : icon;
+        if (btn && !(typeof btn.closest === "function" && btn.closest("tts-control")) && isElementVisible(btn)) {
+          return true;
+        }
+      }
+    }
+
+    return false;
+  }
+
+  function isDeepResearchActiveNow() {
+    const curBadge = detectCurrentModelBadge();
+    if (curBadge && /deep\s*research/i.test(curBadge)) return true;
+    const drEl = document.querySelector(
+      'deep-research-panel, [data-test-id*="deep-research" i], research-steps, .deep-research-progress, .research-in-progress'
+    );
+    return Boolean(drEl && isElementVisible(drEl));
+  }
+
+  function hasResponseCompletionActions(respEl) {
+    if (!respEl || typeof respEl.querySelectorAll !== "function") return false;
+    const actionBar =
+      typeof respEl.querySelector === "function"
+        ? respEl.querySelector(
+            'message-actions, .message-actions, .response-footer-actions, [data-test-id*="message-actions" i]'
+          )
+        : null;
+    const scope = actionBar || respEl;
+    const btns = Array.from(scope.querySelectorAll("button"));
+    for (const btn of btns) {
+      if (
+        typeof btn.closest === "function" &&
+        btn.closest("code-block, pre, model-thoughts, sources-carousel, grounding-sources")
+      ) {
+        continue;
+      }
+      if (!isElementVisible(btn)) continue;
+      const aria = `${btn.getAttribute?.("aria-label") || ""} ${
+        btn.getAttribute?.("mattooltip") || ""
+      } ${btn.getAttribute?.("data-test-id") || ""}`.toLowerCase();
+      if (
+        /\b(good response|bad response|copy|regenerate|redo|modify response)\b/.test(aria) ||
+        /赞同|不赞同|复制|重新生成|重试|修改回复/.test(aria)
+      ) {
+        return true;
+      }
+      const iconEls =
+        typeof btn.querySelectorAll === "function"
+          ? Array.from(
+              btn.querySelectorAll(
+                "gem-icon, mat-icon, .mat-icon, .google-symbols, .lumi-symbols, [data-mat-icon-name], [fonticon]"
+              )
+            )
+          : [];
+      const iconTxt = iconEls
+        .map(
+          (n) =>
+            `${n.getAttribute?.("data-mat-icon-name") || ""} ${
+              n.getAttribute?.("fonticon") || ""
+            } ${n.textContent || ""}`
+        )
+        .join(" ")
+        .toLowerCase();
+      if (/\b(thumb_up|thumb_down|content_copy|refresh|redo)\b/.test(iconTxt)) {
+        return true;
       }
     }
     return false;
@@ -448,41 +664,24 @@
     return extractPureModelName(parts);
   }
 
+  const MENU_OVERLAY_PANEL_SELECTOR =
+    '.cdk-overlay-pane [role="menu"], .cdk-overlay-pane .mat-mdc-menu-panel';
   const MENU_OVERLAY_ITEM_SELECTOR =
-    '.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane .mat-mdc-menu-item, .cdk-overlay-pane button';
+    '.cdk-overlay-pane [role="menu"] [role="menuitem"], .cdk-overlay-pane [role="menu"] [role="menuitemradio"], .cdk-overlay-pane [role="menu"] .mat-mdc-menu-item, .cdk-overlay-pane [role="menu"] button, .cdk-overlay-pane .mat-mdc-menu-panel [role="menuitem"], .cdk-overlay-pane .mat-mdc-menu-panel [role="menuitemradio"], .cdk-overlay-pane .mat-mdc-menu-panel .mat-mdc-menu-item, .cdk-overlay-pane .mat-mdc-menu-panel button';
 
   function isOverlayPaneVisible(pane) {
     if (!pane) return false;
-    if (pane.hidden || (typeof pane.getAttribute === "function" && pane.getAttribute("aria-hidden") === "true")) {
+    if (
+      pane.hidden ||
+      (typeof pane.getAttribute === "function" && pane.getAttribute("aria-hidden") === "true")
+    ) {
       return false;
     }
-    const style = pane.style;
-    if (style && (style.display === "none" || style.visibility === "hidden")) {
-      return false;
-    }
-    if (pane.offsetParent !== null) return true;
-    if (typeof window.getComputedStyle === "function") {
-      try {
-        const cs = window.getComputedStyle(pane);
-        if (cs && (cs.display === "none" || cs.visibility === "hidden")) return false;
-        if (cs && cs.position === "fixed") return true;
-      } catch {
-        // ignore
-      }
-    }
-    if (typeof pane.getClientRects === "function") {
-      try {
-        const rects = pane.getClientRects();
-        if (rects && rects.length > 0) return true;
-      } catch {
-        // ignore
-      }
-    }
-    return false;
+    return isElementVisible(pane);
   }
 
   function isPeriodicElementButtonText(txt) {
-    return /^\d+\s+[A-Z][a-z]?$/.test(txt);
+    return /^\d{1,3}\s+[A-Z][a-z]?(?:\s+[A-Za-z]+)?$/.test(String(txt || "").trim());
   }
 
   function findPeriodicTableOverlay() {
@@ -491,15 +690,7 @@
     );
     for (const pane of panes) {
       const paneText = (pane.textContent || pane.innerText || "").replace(/\s+/g, " ");
-      if (/periodic\s+table/i.test(paneText)) {
-        return pane;
-      }
-      if (
-        (typeof pane.matches === "function" &&
-          pane.matches('mat-dialog-container, [role="dialog"]')) ||
-        (typeof pane.querySelector === "function" &&
-          pane.querySelector('mat-dialog-container, [role="dialog"]'))
-      ) {
+      if (/periodic\s+table|元素周期表/i.test(paneText)) {
         return pane;
       }
       if (typeof pane.querySelectorAll === "function") {
@@ -577,7 +768,7 @@
     if (typeof ptPane.querySelector === "function") {
       try {
         closeBtn = ptPane.querySelector(
-          'button[aria-label*="Close" i], button[aria-label*="关闭"], [mat-dialog-close], button.close-button'
+          'button[aria-label*="Close" i], button[aria-label*="关闭"], [mat-dialog-close], [matdialogclose], button.close-button, button.close-btn, button[data-test-id*="close" i]'
         );
       } catch {
         // fallback to manual button scan below if selector engine rejects CSS4 case flag
@@ -614,17 +805,25 @@
           typeof btn.querySelectorAll === "function"
             ? Array.from(
                 btn.querySelectorAll(
-                  "mat-icon, .mat-icon, .google-symbols, [data-mat-icon-name], [fonticon]"
+                  "gem-icon, mat-icon, .mat-icon, .google-symbols, .lumi-symbols, svg, [data-mat-icon-name], [fonticon]"
                 )
               )
             : [];
         const iconTokens = iconEls
-          .map(
-            (n) =>
-              `${(typeof n.getAttribute === "function" && n.getAttribute("data-mat-icon-name")) || ""} ${
-                (typeof n.getAttribute === "function" && n.getAttribute("fonticon")) || ""
-              } ${n.textContent || ""}`
-          )
+          .map((n) => {
+            const useEl =
+              typeof n.querySelector === "function" ? n.querySelector("use") : null;
+            const useHref = useEl
+              ? `${useEl.getAttribute?.("href") || ""} ${useEl.getAttribute?.("xlink:href") || ""}`
+              : "";
+            return `${
+              (typeof n.getAttribute === "function" && n.getAttribute("data-mat-icon-name")) || ""
+            } ${(typeof n.getAttribute === "function" && n.getAttribute("fonticon")) || ""} ${
+              (typeof n.getAttribute === "function" && n.getAttribute("icon")) || ""
+            } ${(typeof n.getAttribute === "function" && n.getAttribute("name")) || ""} ${useHref} ${
+              n.textContent || ""
+            }`;
+          })
           .join(" ")
           .toLowerCase();
 
@@ -642,28 +841,22 @@
         }
       }
 
-      // Fallback: first header <button> near "The Periodic Table of Gemini" (non-element button)
-      if (!closeBtn) {
-        let headerBtn = null;
-        if (typeof ptPane.querySelector === "function") {
-          try {
-            headerBtn = ptPane.querySelector(
-              "header button, [mat-dialog-title] button, .dialog-header button, .modal-header button"
-            );
-          } catch {
-            // ignore
-          }
-        }
-        if (headerBtn) {
-          closeBtn = headerBtn;
-        } else {
-          for (const btn of allBtns) {
-            const rawTxt = (btn.textContent || btn.innerText || "").replace(/\s+/g, " ").trim();
-            if (!/^\d+\s*[A-Za-z]{1,3}$/.test(rawTxt) && rawTxt.length <= 12) {
-              closeBtn = btn;
-              break;
+      // Safe header close button fallback (explicitly inside header/title container and never an element tile)
+      if (!closeBtn && typeof ptPane.querySelector === "function") {
+        try {
+          const headerBtn = ptPane.querySelector(
+            "header button, [mat-dialog-title] button, .dialog-header button, .modal-header button"
+          );
+          if (headerBtn) {
+            const hTxt = (headerBtn.textContent || headerBtn.innerText || "")
+              .replace(/\s+/g, " ")
+              .trim();
+            if (!isPeriodicElementButtonText(hTxt)) {
+              closeBtn = headerBtn;
             }
           }
+        } catch {
+          // ignore
         }
       }
     }
@@ -671,6 +864,18 @@
     if (closeBtn) {
       dispatchMenuClick(closeBtn);
     }
+
+    // Also click any visible CDK backdrop to dismiss modal cleanly
+    const backdrops = Array.from(document.querySelectorAll(".cdk-overlay-backdrop")).filter(
+      (b) => !b.hidden && (!b.style || b.style.display !== "none")
+    );
+    backdrops.forEach((b) => {
+      try {
+        b.click();
+      } catch {
+        // ignore
+      }
+    });
 
     const escInit = {
       key: "Escape",
@@ -748,7 +953,7 @@
 
     trigger.click();
     await waitForCondition(
-      () => document.querySelector(MENU_OVERLAY_ITEM_SELECTOR),
+      () => document.querySelector(MENU_OVERLAY_PANEL_SELECTOR) || document.querySelector(MENU_OVERLAY_ITEM_SELECTOR),
       600,
       50
     );
@@ -759,7 +964,7 @@
       await sleep(80);
       trigger.click();
       await waitForCondition(
-        () => document.querySelector(MENU_OVERLAY_ITEM_SELECTOR),
+        () => document.querySelector(MENU_OVERLAY_PANEL_SELECTOR) || document.querySelector(MENU_OVERLAY_ITEM_SELECTOR),
         600,
         50
       );
@@ -771,7 +976,7 @@
     const els = Array.from(document.querySelectorAll(MENU_OVERLAY_ITEM_SELECTOR));
     return els.some(
       (el) =>
-        el.offsetParent !== null &&
+        isElementVisible(el) &&
         !(typeof el.closest === "function" && el.closest("mat-snack-bar-container"))
     );
   }
@@ -786,9 +991,9 @@
         Boolean(
           typeof p.querySelector === "function"
             ? p.querySelector(
-                '[role="menu"], [role="menuitem"], [role="menuitemradio"], .mat-mdc-menu-panel, .mat-mdc-menu-item, [role="dialog"], mat-dialog-container, button'
+                '[role="menu"], [role="menuitem"], [role="menuitemradio"], .mat-mdc-menu-panel, .mat-mdc-menu-item'
               )
-            : true
+            : false
         )
     );
   }
@@ -797,86 +1002,232 @@
     if (!curBadge || !targetModel) return false;
     const cur = String(curBadge).trim().toLowerCase();
     const norm = String(targetModel).trim().toLowerCase();
-    if (!cur || !norm) return false;
+    if (!cur || !norm || norm === "gemini") return false;
     return cur === norm || norm.endsWith(" " + cur) || cur.endsWith(" " + norm);
   }
 
   function resolveActiveBadgeFromModels(models, fallbackBadge) {
-    const activeM = models.find((m) => m.selected);
+    const activeM = models.find((m) => m.selected && !m.locked);
     if (activeM) return activeM.badge;
     const cur = String(fallbackBadge || detectCurrentModelBadge() || "").trim();
     if (!cur) return "";
     const curLower = cur.toLowerCase();
     const bySuffix = models.find(
       (m) =>
-        m.badge.toLowerCase() === curLower ||
-        m.badge.toLowerCase().endsWith(" " + curLower)
+        !m.locked &&
+        (m.badge.toLowerCase() === curLower ||
+          m.badge.toLowerCase().endsWith(" " + curLower) ||
+          curLower.endsWith(" " + m.badge.toLowerCase()))
     );
     return bySuffix ? bySuffix.badge : cur;
   }
 
-  function inspectMenuItemFlags(el) {
+  const UPSELL_BADGE_RE =
+    /\b(unlock|upgrade|try\s+gemini|gemini\s+advanced|google\s+one|plus)\b|解锁|升级/i;
+
+  function inspectMenuItemFlags(el, linesArg) {
+    if (!el) return { locked: false, selected: false };
     const rawHtml = (el.innerHTML || "").toLowerCase();
-    const iconTexts = Array.from(
-      el.querySelectorAll("mat-icon, .mat-icon, .google-symbols, [data-mat-icon-name]")
-    )
-      .map(
-        (n) =>
-          `${n.getAttribute("data-mat-icon-name") || ""} ${n.getAttribute("fonticon") || ""} ${
-            n.textContent || ""
-          }`
-      )
+    const rawText = el.textContent || el.innerText || "";
+    const cls = (
+      typeof el.className === "string"
+        ? el.className
+        : (typeof el.getAttribute === "function" && el.getAttribute("class")) || ""
+    ).toLowerCase();
+
+    const iconNodes =
+      typeof el.querySelectorAll === "function"
+        ? Array.from(
+            el.querySelectorAll(
+              "gem-icon, mat-icon, .mat-icon, .google-symbols, .lumi-symbols, svg, [data-mat-icon-name], [fonticon]"
+            )
+          )
+        : [];
+    const iconTexts = iconNodes
+      .map((n) => {
+        const useEl =
+          typeof n.querySelector === "function" ? n.querySelector("use") : null;
+        const useHref = useEl
+          ? `${useEl.getAttribute?.("href") || ""} ${useEl.getAttribute?.("xlink:href") || ""}`
+          : "";
+        return `${n.getAttribute?.("data-mat-icon-name") || ""} ${
+          n.getAttribute?.("fonticon") || ""
+        } ${n.getAttribute?.("icon") || ""} ${n.getAttribute?.("name") || ""} ${
+          n.getAttribute?.("aria-label") || ""
+        } ${useHref} ${n.textContent || ""}`;
+      })
       .join(" ")
       .toLowerCase();
 
+    const lines = Array.isArray(linesArg) ? linesArg : extractCleanLines(el);
+    const secondaryLinesText = lines.slice(1).join(" ");
+
+    const badgeEls =
+      typeof el.querySelectorAll === "function"
+        ? Array.from(
+            el.querySelectorAll(
+              '[class*="badge" i], [class*="pill" i], [class*="chip" i], [class*="tag" i], [class*="upsell" i], [class*="upgrade" i], [class*="lock" i], [data-test-id*="upsell" i], [data-test-id*="upgrade" i], [data-test-id*="lock" i]'
+            )
+          )
+        : [];
+    const badgeText = badgeEls.map((b) => b.textContent || b.innerText || "").join(" ");
+    const hasLockedChildClass =
+      typeof el.querySelector === "function" &&
+      Boolean(
+        el.querySelector(
+          '.locked, .is-locked, .upsell, .upsell-badge, .upgrade-badge, [class*="paywall" i], [aria-disabled="true"]'
+        )
+      );
+
+    const hasDisabledAttr =
+      Boolean(el.disabled) ||
+      (typeof el.getAttribute === "function" &&
+        (el.getAttribute("aria-disabled") === "true" ||
+          (typeof el.hasAttribute === "function" &&
+            el.hasAttribute("disabled") &&
+            el.getAttribute("disabled") !== "false")));
+
+    const hasLockedClass =
+      /\b(locked|is-locked|disabled|is-disabled|mat-mdc-menu-item-disabled|upsell|paywall|upgrade|premium-locked)\b/i.test(
+        cls
+      ) || hasLockedChildClass;
+
     const locked =
+      hasDisabledAttr ||
+      hasLockedClass ||
       iconTexts.includes("lock") ||
       rawHtml.includes('"lock"') ||
-      el.getAttribute("aria-disabled") === "true";
+      rawText.includes("🔒") ||
+      rawText.includes("🔐") ||
+      UPSELL_BADGE_RE.test(secondaryLinesText) ||
+      UPSELL_BADGE_RE.test(badgeText);
 
-    const selected =
-      el.getAttribute("aria-checked") === "true" ||
-      el.classList.contains("is-selected") ||
-      el.classList.contains("mdc-list-item--selected") ||
-      iconTexts.includes("check") ||
-      iconTexts.includes("done");
+    const rawSelected =
+      (typeof el.getAttribute === "function" && el.getAttribute("aria-checked") === "true") ||
+      Boolean(el.classList && el.classList.contains("is-selected")) ||
+      Boolean(el.classList && el.classList.contains("mdc-list-item--selected")) ||
+      /\b(check|done|check_circle)\b/.test(iconTexts);
 
-    return { locked, selected };
+    return { locked, selected: !locked && rawSelected };
+  }
+
+  function getOpenMenuPanelElements(ptOverlay) {
+    const panels = [];
+    const seen = new Set();
+    const overlayPanes = Array.from(document.querySelectorAll(".cdk-overlay-pane")).filter((p) =>
+      isOverlayPaneVisible(p)
+    );
+
+    for (const pane of overlayPanes) {
+      if (
+        ptOverlay &&
+        (ptOverlay === pane ||
+          (typeof ptOverlay.contains === "function" && ptOverlay.contains(pane)))
+      ) {
+        continue;
+      }
+      if (
+        typeof pane.querySelector === "function" &&
+        pane.querySelector("mat-snack-bar-container")
+      ) {
+        continue;
+      }
+      if (
+        typeof pane.matches === "function" &&
+        pane.matches('[role="menu"], .mat-mdc-menu-panel')
+      ) {
+        if (!seen.has(pane)) {
+          seen.add(pane);
+          panels.push(pane);
+        }
+      }
+      if (typeof pane.querySelectorAll === "function") {
+        const subMenus = Array.from(
+          pane.querySelectorAll('[role="menu"], .mat-mdc-menu-panel')
+        );
+        for (const m of subMenus) {
+          if (!seen.has(m) && isOverlayPaneVisible(m)) {
+            seen.add(m);
+            panels.push(m);
+          }
+        }
+      }
+    }
+
+    if (panels.length === 0) {
+      const directMenus = Array.from(
+        document.querySelectorAll('[role="menu"], .mat-mdc-menu-panel')
+      );
+      for (const m of directMenus) {
+        if (seen.has(m) || !isOverlayPaneVisible(m)) continue;
+        if (
+          ptOverlay &&
+          (ptOverlay === m ||
+            (typeof ptOverlay.contains === "function" && ptOverlay.contains(m)))
+        ) {
+          continue;
+        }
+        if (
+          typeof m.closest === "function" &&
+          m.closest("side-navigation-content, bard-sidenav, mat-sidenav, mat-snack-bar-container")
+        ) {
+          continue;
+        }
+        seen.add(m);
+        panels.push(m);
+      }
+    }
+
+    return panels;
   }
 
   function parseOpenModelPanels() {
     const ptOverlay = findPeriodicTableOverlay();
-    const ptExcluded =
-      ptOverlay && typeof ptOverlay.querySelectorAll === "function"
-        ? new Set(
-            Array.from(
-              ptOverlay.querySelectorAll(
-                '[role="menuitem"], [role="menuitemradio"], .mat-mdc-menu-item, button, *'
-              )
-            )
-          )
-        : null;
+    const menuPanels = getOpenMenuPanelElements(ptOverlay);
 
-    const items = Array.from(document.querySelectorAll(MENU_OVERLAY_ITEM_SELECTOR)).filter(
-      (el) => {
-        if (el.offsetParent === null) return false;
-        if (
-          ptOverlay &&
-          (ptOverlay === el ||
-            (ptExcluded && ptExcluded.has(el)) ||
-            (typeof ptOverlay.contains === "function" && ptOverlay.contains(el)))
-        ) {
-          return false;
-        }
-        if (
-          typeof el.closest === "function" &&
-          el.closest('[role="dialog"], mat-dialog-container')
-        ) {
-          return false;
-        }
-        return true;
+    const rawItems = [];
+    const seenEls = new Set();
+    for (const menuEl of menuPanels) {
+      if (typeof menuEl.querySelectorAll !== "function") continue;
+      const candidates = Array.from(
+        menuEl.querySelectorAll(
+          '[role="menuitem"], [role="menuitemradio"], .mat-mdc-menu-item, button'
+        )
+      );
+      for (const el of candidates) {
+        if (seenEls.has(el)) continue;
+        seenEls.add(el);
+        rawItems.push(el);
       }
-    );
+    }
+
+    const rawItemSet = new Set(rawItems);
+    const items = rawItems.filter((el) => {
+      if (!isElementVisible(el)) return false;
+      if (
+        ptOverlay &&
+        (ptOverlay === el ||
+          (typeof ptOverlay.contains === "function" && ptOverlay.contains(el)))
+      ) {
+        return false;
+      }
+      // Drop nested <button> when an ancestor menuitem is already collected
+      if (
+        el.tagName &&
+        el.tagName.toLowerCase() === "button" &&
+        !(
+          typeof el.matches === "function" &&
+          el.matches('[role="menuitem"], [role="menuitemradio"], .mat-mdc-menu-item')
+        ) &&
+        typeof el.closest === "function"
+      ) {
+        const ancItem = el.closest('[role="menuitem"], [role="menuitemradio"], .mat-mdc-menu-item');
+        if (ancItem && ancItem !== el && rawItemSet.has(ancItem)) {
+          return false;
+        }
+      }
+      return true;
+    });
 
     const models = [];
     const thinkingLevels = [];
@@ -899,7 +1250,7 @@
         const key = title.toLowerCase();
         if (!seenThinking.has(key)) {
           seenThinking.add(key);
-          const { selected } = inspectMenuItemFlags(item);
+          const { selected } = inspectMenuItemFlags(item, lines);
           thinkingLevels.push({
             id: title,
             title,
@@ -911,22 +1262,22 @@
         continue;
       }
 
-      if (/^(upgrade|get gemini|try gemini|learn more|manage|升级|了解详情)/i.test(title)) {
+      if (NON_MODEL_LABEL_RE.test(title)) {
         continue;
       }
 
       if (title.length > 42) continue;
-      const pureName = extractPureModelName(lines);
+      const pureName = extractPureModelName(lines, item);
       if (!pureName) continue;
       const key = pureName.toLowerCase();
       if (seenModels.has(key)) continue;
       seenModels.add(key);
 
-      const { locked, selected } = inspectMenuItemFlags(item);
+      const { locked, selected } = inspectMenuItemFlags(item, lines);
       models.push({
         id: pureName,
         title: pureName,
-        subtitle: "",
+        subtitle,
         badge: pureName,
         locked,
         selected,
@@ -935,6 +1286,51 @@
     }
 
     return { models, thinkingLevels, thinkingTrigger };
+  }
+
+  async function expandThinkingSubmenuIfPresent(parsed) {
+    if (!parsed || !parsed.thinkingTrigger || parsed.thinkingLevels.length > 0) {
+      return parsed;
+    }
+    const trig = parsed.thinkingTrigger;
+    const hoverInit = { bubbles: true, cancelable: true, composed: true, view: window };
+    try {
+      if (typeof PointerEvent === "function" && typeof trig.dispatchEvent === "function") {
+        trig.dispatchEvent(new PointerEvent("pointerenter", hoverInit));
+        trig.dispatchEvent(new PointerEvent("pointerover", hoverInit));
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      if (typeof MouseEvent === "function" && typeof trig.dispatchEvent === "function") {
+        trig.dispatchEvent(new MouseEvent("mouseenter", hoverInit));
+        trig.dispatchEvent(new MouseEvent("mouseover", hoverInit));
+      }
+    } catch {
+      // ignore
+    }
+
+    let subParsed = await waitForCondition(() => {
+      const cur = parseOpenModelPanels();
+      return cur.thinkingLevels.length > 0 ? cur : null;
+    }, 300, 40);
+
+    if (!subParsed) {
+      dispatchMenuClick(trig);
+      subParsed = await waitForCondition(() => {
+        const cur = parseOpenModelPanels();
+        return cur.thinkingLevels.length > 0 ? cur : null;
+      }, 360, 45);
+    }
+
+    if (subParsed && subParsed.thinkingLevels.length > 0) {
+      parsed.thinkingLevels = subParsed.thinkingLevels;
+      if (subParsed.models.length > 0 && parsed.models.length === 0) {
+        parsed.models = subParsed.models;
+      }
+    }
+    return parsed;
   }
 
   function discoverModelsInternal() {
@@ -946,24 +1342,7 @@
       try {
         await openCleanModelMenu(trigger);
 
-        let parsed = parseOpenModelPanels();
-        if (parsed.thinkingTrigger && parsed.thinkingLevels.length === 0) {
-          try {
-            if (typeof MouseEvent === "function") {
-              parsed.thinkingTrigger.dispatchEvent(
-                new MouseEvent("mouseenter", { bubbles: true, cancelable: true, view: window })
-              );
-            }
-          } catch {
-            // ignore
-          }
-          dispatchMenuClick(parsed.thinkingTrigger);
-          await sleep(150);
-          const subParsed = parseOpenModelPanels();
-          if (subParsed.thinkingLevels.length > 0) {
-            parsed.thinkingLevels = subParsed.thinkingLevels;
-          }
-        }
+        const parsed = await expandThinkingSubmenuIfPresent(parseOpenModelPanels());
 
         await closeOpenOverlays();
         await sleep(60);
@@ -978,7 +1357,7 @@
             models: cleanModels,
             activeBadge: resolveActiveBadgeFromModels(cleanModels),
             thinkingLevels: cleanThinking,
-            activeThinkingLevel: activeT ? activeT.id : undefined,
+            activeThinkingLevel: cleanThinking.length === 0 ? "" : activeT ? activeT.id : "",
           });
         }
       } catch (e) {
@@ -992,7 +1371,7 @@
     if (!modelTarget || isNotebookHost) return Promise.resolve();
     return runWithOverlayLock(async () => {
       const norm = String(modelTarget).trim().toLowerCase();
-      if (!norm) return;
+      if (!norm || norm === "gemini") return;
 
       const cur = detectCurrentModelBadge();
       if (cur && isModelAlreadyActive(cur, modelTarget)) {
@@ -1006,49 +1385,93 @@
       try {
         await openCleanModelMenu(trigger);
 
-        const { models, thinkingLevels } = parseOpenModelPanels();
-        const match = models.find((m) => {
-          const idL = m.id.toLowerCase();
-          const titleL = m.title.toLowerCase();
-          const badgeL = m.badge.toLowerCase();
-          return (
-            idL === norm ||
-            titleL === norm ||
-            badgeL === norm ||
-            idL.endsWith(" " + norm) ||
-            badgeL.endsWith(" " + norm) ||
-            norm.endsWith(" " + idL) ||
-            `${m.title} ${m.subtitle}`.toLowerCase().includes(norm)
-          );
-        });
+        const parsed = parseOpenModelPanels();
+        const { models } = parsed;
+        let { thinkingLevels } = parsed;
 
-        if (match && !match.locked && match._el) {
+        const match =
+          models.find((m) => {
+            const idL = m.id.toLowerCase();
+            const titleL = m.title.toLowerCase();
+            const badgeL = m.badge.toLowerCase();
+            return (
+              idL === norm ||
+              titleL === norm ||
+              badgeL === norm ||
+              idL.endsWith(" " + norm) ||
+              badgeL.endsWith(" " + norm) ||
+              norm.endsWith(" " + idL)
+            );
+          }) ||
+          models.find((m) => `${m.title} ${m.subtitle}`.toLowerCase().includes(norm));
+
+        const didClick = Boolean(match && !match.locked && match._el);
+        if (didClick) {
           dispatchMenuClick(match._el);
           await waitForCondition(
             () =>
-              !document.querySelector(
-                '.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane .mat-mdc-menu-item'
-              ) && !hasOpenOverlayMenuItems(),
+              !document.querySelector(MENU_OVERLAY_PANEL_SELECTOR) && !hasOpenOverlayMenuItems(),
             500,
             50
           );
           if (hasVisibleOverlayPane()) {
             await closeOpenOverlays();
           }
+          await sleep(80);
         } else {
           await closeOpenOverlays();
         }
 
+        const actualBadge = detectCurrentModelBadge();
+        const switchedToMatch = Boolean(
+          didClick &&
+            match &&
+            (actualBadge ? isModelAlreadyActive(actualBadge, match.badge || match.id) : true)
+        );
+
+        // When switching to a new model, inspect its submenu so thinkingLevels / activeThinkingLevel stay accurate
+        if (switchedToMatch) {
+          await openCleanModelMenu(trigger);
+          const postParsed = await expandThinkingSubmenuIfPresent(parseOpenModelPanels());
+          await closeOpenOverlays();
+          if (postParsed.models.length > 0 || postParsed.thinkingLevels.length > 0) {
+            thinkingLevels = postParsed.thinkingLevels;
+          } else {
+            thinkingLevels = [];
+          }
+        }
+
+        const verifiedBadge = switchedToMatch
+          ? match.badge
+          : resolveActiveBadgeFromModels(models, actualBadge || cur);
+
         const cleanModels = models.map(({ _el, ...rest }) => ({
           ...rest,
-          selected: match ? rest.id === match.id : rest.selected,
+          selected:
+            !rest.locked &&
+            (switchedToMatch
+              ? rest.id === match.id
+              : verifiedBadge
+              ? isModelAlreadyActive(verifiedBadge, rest.badge || rest.id)
+              : Boolean(rest.selected)),
         }));
+        const cleanThinking = thinkingLevels.map(({ _el, ...r }) => r);
+
         if (cleanModels.length > 0) {
           hasEmittedModelsOnce = true;
+          const activeT = cleanThinking.find((t) => t.selected);
           emitEvent("gemini-models-state", {
             models: cleanModels,
-            activeBadge: match ? match.badge : resolveActiveBadgeFromModels(cleanModels),
-            thinkingLevels: thinkingLevels.map(({ _el, ...r }) => r),
+            activeBadge: verifiedBadge || resolveActiveBadgeFromModels(cleanModels, actualBadge || cur),
+            thinkingLevels: cleanThinking,
+            activeThinkingLevel:
+              cleanThinking.length === 0
+                ? ""
+                : activeT
+                ? activeT.id
+                : switchedToMatch
+                ? ""
+                : undefined,
           });
         }
         setTimeout(() => reportStatusInternal(true), 180);
@@ -1068,37 +1491,18 @@
       try {
         await openCleanModelMenu(trigger);
 
-        let parsed = parseOpenModelPanels();
-        if (parsed.thinkingTrigger && parsed.thinkingLevels.length === 0) {
-          try {
-            if (typeof MouseEvent === "function") {
-              parsed.thinkingTrigger.dispatchEvent(
-                new MouseEvent("mouseenter", { bubbles: true, cancelable: true, view: window })
-              );
-            }
-          } catch {
-            // ignore
-          }
-          dispatchMenuClick(parsed.thinkingTrigger);
-          await sleep(160);
-          const subParsed = parseOpenModelPanels();
-          if (subParsed.thinkingLevels.length > 0) {
-            parsed.thinkingLevels = subParsed.thinkingLevels;
-          }
-          if (subParsed.models.length > 0) {
-            parsed.models = subParsed.models;
-          }
-        }
+        const parsed = await expandThinkingSubmenuIfPresent(parseOpenModelPanels());
 
         const norm = String(levelTarget).trim().toLowerCase();
-        const match = parsed.thinkingLevels.find((t) => t.title.toLowerCase() === norm);
-        if (match && match._el) {
+        const match = parsed.thinkingLevels.find(
+          (t) => t.title.toLowerCase() === norm || t.id.toLowerCase() === norm
+        );
+        const didClick = Boolean(match && match._el);
+        if (didClick) {
           dispatchMenuClick(match._el);
           await waitForCondition(
             () =>
-              !document.querySelector(
-                '.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane [role="menuitemradio"], .cdk-overlay-pane .mat-mdc-menu-item'
-              ) && !hasOpenOverlayMenuItems(),
+              !document.querySelector(MENU_OVERLAY_PANEL_SELECTOR) && !hasOpenOverlayMenuItems(),
             500,
             50
           );
@@ -1110,18 +1514,26 @@
         }
 
         const cleanModels = parsed.models.map(({ _el, ...r }) => r);
+        const cleanThinking = parsed.thinkingLevels.map(({ _el, ...r }) => ({
+          ...r,
+          selected: didClick ? r.id === match.id : r.selected,
+        }));
         if (cleanModels.length > 0) {
           hasEmittedModelsOnce = true;
         }
-        emitEvent("gemini-models-state", {
-          models: cleanModels,
-          activeBadge: resolveActiveBadgeFromModels(cleanModels),
-          thinkingLevels: parsed.thinkingLevels.map(({ _el, ...r }) => ({
-            ...r,
-            selected: match ? r.id === match.id : r.selected,
-          })),
-          activeThinkingLevel: match ? match.id : levelTarget,
-        });
+        if (cleanModels.length > 0 || cleanThinking.length > 0) {
+          const activeExisting = cleanThinking.find((t) => t.selected);
+          emitEvent("gemini-models-state", {
+            models: cleanModels,
+            activeBadge: resolveActiveBadgeFromModels(cleanModels),
+            thinkingLevels: cleanThinking,
+            activeThinkingLevel: didClick
+              ? match.id
+              : activeExisting
+              ? activeExisting.id
+              : "",
+          });
+        }
       } catch (e) {
         console.warn("[GeminiBridge] setThinkingLevel error:", e);
         await closeOpenOverlays();
@@ -1181,8 +1593,10 @@
       )
     );
 
+    const cleanPathname = stripGoogleAccountPrefix(location.pathname);
+
     // Also include standalone Gem cards if currently browsing /gems/view
-    if (location.pathname.startsWith("/gems")) {
+    if (cleanPathname.startsWith("/gems")) {
       const managerCards = Array.from(
         document.querySelectorAll('a[href*="/gem/"], [data-test-id*="gem-card" i]')
       );
@@ -1245,7 +1659,7 @@
     });
 
     // If currently inside an active /gem/<id> conversation not listed in collapsed shortlist
-    if (location.pathname.startsWith("/gem/")) {
+    if (cleanPathname.startsWith("/gem/")) {
       const curNorm = normalizeComparableUrl(location.href);
       if (!gems.some((g) => g.href && normalizeComparableUrl(g.href) === curNorm)) {
         const headerTitleEl = document.querySelector(
@@ -1483,17 +1897,26 @@
   }
 
   function escapeTableCellMarkdown(raw) {
-    // Escape '|' outside backtick inline code spans
-    const parts = raw.split(/(`+[^`]*`+)/g);
-    return parts
-      .map((seg) => (seg.startsWith("`") ? seg : seg.replace(/\|/g, "\\|")))
-      .join("");
+    // Escape unescaped '|' across the entire table cell (GFM parses cell pipes before inline backticks)
+    return String(raw || "").replace(/(\\)?\|/g, (m, slash) => (slash ? m : "\\|"));
   }
 
-  function serializeInlineOrBlock(node, inTable = false) {
+  function wrapInlineMarker(raw, marker) {
+    if (!raw) return "";
+    const trimmed = raw.trim();
+    if (!trimmed) return raw;
+    const leadMatch = raw.match(/^[ \t]+/);
+    const trailMatch = raw.match(/[ \t]+$/);
+    const lead = leadMatch ? leadMatch[0] : "";
+    const trail = trailMatch ? trailMatch[0] : "";
+    return `${lead}${marker}${trimmed}${marker}${trail}`;
+  }
+
+  function serializeInlineOrBlock(node, inTable = false, allowAriaHidden = false) {
     if (!node) return "";
     if (node.nodeType === Node.TEXT_NODE) {
-      return node.nodeValue || "";
+      // Escape non-math currency '$' when followed by a digit so remark-math never misparses prices
+      return (node.nodeValue || "").replace(/(\\)?\$(?=\d)/g, (m, slash) => (slash ? m : "\\$"));
     }
     if (node.nodeType !== Node.ELEMENT_NODE) {
       return "";
@@ -1508,20 +1931,25 @@
       return `[${citNum}]`;
     }
 
-    if (
+    const isAlwaysHiddenChrome =
       tag === "button" ||
       tag === "mat-icon" ||
+      tag === "gem-icon" ||
       tag === "svg" ||
       tag === "style" ||
       tag === "script" ||
       tag === "model-thoughts" ||
       tag === "sources-carousel" ||
       tag === "grounding-sources" ||
+      el.classList.contains("mat-icon") ||
+      el.classList.contains("google-symbols") ||
+      el.classList.contains("lumi-symbols") ||
+      el.classList.contains("cdk-visually-hidden") ||
       el.classList.contains("code-block-decoration") ||
       el.classList.contains("buttons") ||
-      el.classList.contains("sources-container") ||
-      el.getAttribute("aria-hidden") === "true"
-    ) {
+      el.classList.contains("sources-container");
+
+    if (isAlwaysHiddenChrome || (!allowAriaHidden && el.getAttribute("aria-hidden") === "true")) {
       if (
         !el.hasAttribute("data-math") &&
         !el.classList.contains("katex") &&
@@ -1540,11 +1968,12 @@
           el.classList.contains("katex-display") ||
           tag === "div" ||
           el.getAttribute("display") === "block" ||
+          /\r?\n/.test(rawTex) ||
           Boolean(el.parentElement && el.parentElement.classList.contains("math-block"));
         if (isBlock && !inTable) {
           return `\n\n$$\n${rawTex}\n$$\n\n`;
         }
-        return `$${rawTex}$`;
+        return `$${rawTex.replace(/\s*\r?\n\s*/g, " ")}$`;
       }
       return "";
     }
@@ -1553,7 +1982,9 @@
       const ann = el.querySelector('annotation[encoding="application/x-tex"]');
       const rawTex = ann ? ann.textContent.trim() : (el.getAttribute("data-math") || "").trim();
       if (rawTex) {
-        return inTable ? `$${rawTex}$` : `\n\n$$\n${rawTex}\n$$\n\n`;
+        return inTable
+          ? `$${rawTex.replace(/\s*\r?\n\s*/g, " ")}$`
+          : `\n\n$$\n${rawTex}\n$$\n\n`;
       }
       const katexHtml = el.querySelector(".katex-html");
       return katexHtml ? katexHtml.textContent || "" : "";
@@ -1563,7 +1994,10 @@
       const ann = el.querySelector('annotation[encoding="application/x-tex"]');
       const rawTex = ann ? ann.textContent.trim() : (el.getAttribute("data-math") || "").trim();
       if (rawTex) {
-        return `$${rawTex}$`;
+        if (!inTable && /\r?\n/.test(rawTex)) {
+          return `\n\n$$\n${rawTex}\n$$\n\n`;
+        }
+        return `$${rawTex.replace(/\s*\r?\n\s*/g, " ")}$`;
       }
       const katexHtml = el.querySelector(".katex-html");
       return katexHtml ? katexHtml.textContent || "" : "";
@@ -1575,18 +2009,42 @@
       if (langSpan && langSpan.textContent) {
         lang = langSpan.textContent.trim().toLowerCase().replace(/[^a-z0-9+#_-]/g, "");
       }
-      const codeEl = el.querySelector("pre code, code") || el;
+      const codeEl = el.querySelector("pre code, code, pre") || el;
       if (!lang && codeEl.className && typeof codeEl.className === "string") {
         const m = codeEl.className.match(/language-([a-zA-Z0-9+#_-]+)/);
         if (m) lang = m[1];
       }
-      const codeText = (codeEl.textContent || "").replace(/\n+$/, "");
-      return `\n\n\`\`\`${lang}\n${codeText}\n\`\`\`\n\n`;
+      const codeText = (codeEl.textContent || "").replace(/\r\n/g, "\n").replace(/\n+$/, "");
+      const backtickRuns = codeText.match(/`+/g);
+      const maxRun = backtickRuns ? Math.max(...backtickRuns.map((s) => s.length)) : 0;
+
+      if (inTable) {
+        const inlineLines = codeText
+          .split("\n")
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .join(" ");
+        if (!inlineLines) return "";
+        const inlineDelim = "`".repeat(Math.max(1, maxRun + 1));
+        const pad = inlineLines.startsWith("`") || inlineLines.endsWith("`") ? " " : "";
+        return ` ${inlineDelim}${pad}${inlineLines}${pad}${inlineDelim} `;
+      }
+
+      const fence = "`".repeat(Math.max(3, maxRun + 1));
+      return `\n\n${fence}${lang}\n${codeText}\n${fence}\n\n`;
     }
 
     if (tag === "code") {
-      const txt = (el.textContent || "").trim();
-      return txt.includes("`") ? `\`\` ${txt} \`\`` : `\`${txt}\``;
+      const txt = (el.textContent || "").replace(/\r?\n/g, " ").trim();
+      if (!txt) return "";
+      const runs = txt.match(/`+/g);
+      const maxRun = runs ? Math.max(...runs.map((s) => s.length)) : 0;
+      if (maxRun > 0) {
+        const delim = "`".repeat(maxRun + 1);
+        const pad = txt.startsWith("`") || txt.endsWith("`") ? " " : "";
+        return `${delim}${pad}${txt}${pad}${delim}`;
+      }
+      return `\`${txt}\``;
     }
 
     if (tag === "table") {
@@ -1595,7 +2053,7 @@
       const matrix = rows.map((tr) =>
         Array.from(tr.querySelectorAll("th, td")).map((cell) =>
           escapeTableCellMarkdown(
-            serializeChildren(cell, true)
+            serializeChildren(cell, true, allowAriaHidden)
               .replace(/\s*\n+\s*/g, " ")
               .trim()
           )
@@ -1616,42 +2074,46 @@
 
     if (/^h[1-6]$/.test(tag)) {
       const level = Number(tag[1]);
-      const content = serializeChildren(el, inTable).trim();
+      const content = serializeChildren(el, inTable, allowAriaHidden).trim();
       return content ? `\n\n${"#".repeat(level)} ${content}\n\n` : "";
     }
 
     if (tag === "br") return inTable ? " " : "\n";
     if (tag === "hr") return "\n\n---\n\n";
     if (tag === "p") {
-      const content = serializeChildren(el, inTable).trim();
+      const content = serializeChildren(el, inTable, allowAriaHidden).trim();
       return content ? (inTable ? `${content} ` : `\n\n${content}\n\n`) : "";
     }
 
     if (tag === "strong" || tag === "b") {
-      const c = serializeChildren(el, inTable).trim();
-      return c ? `**${c}**` : "";
+      return wrapInlineMarker(serializeChildren(el, inTable, allowAriaHidden), "**");
     }
     if (tag === "em" || tag === "i") {
-      const c = serializeChildren(el, inTable).trim();
-      return c ? `*${c}*` : "";
+      return wrapInlineMarker(serializeChildren(el, inTable, allowAriaHidden), "*");
     }
     if (tag === "del" || tag === "s") {
-      const c = serializeChildren(el, inTable).trim();
-      return c ? `~~${c}~~` : "";
+      return wrapInlineMarker(serializeChildren(el, inTable, allowAriaHidden), "~~");
     }
     if (tag === "a") {
-      const c = serializeChildren(el, inTable).trim();
-      const rawHref = el.getAttribute("href") || "";
+      const rawLabel = serializeChildren(el, inTable, allowAriaHidden);
+      const c = rawLabel.trim();
+      const rawHref = (el.getAttribute("href") || "").trim();
       if (rawHref) {
         let fullHref = rawHref;
         if (rawHref.startsWith("/")) {
           fullHref = `${location.origin}${rawHref}`;
         }
-        if (fullHref.startsWith("http")) {
-          return `[${c || fullHref}](${fullHref})`;
+        if (/^https?:\/\/|^mailto:/i.test(fullHref)) {
+          const safeHref = fullHref
+            .replace(/\(/g, "%28")
+            .replace(/\)/g, "%29")
+            .replace(/ /g, "%20");
+          const lead = (rawLabel.match(/^[ \t]+/) || [""])[0];
+          const trail = (rawLabel.match(/[ \t]+$/) || [""])[0];
+          return `${lead}[${c || fullHref}](${safeHref})${trail}`;
         }
       }
-      return c;
+      return rawLabel;
     }
 
     if (tag === "ul" || tag === "ol") {
@@ -1661,7 +2123,7 @@
       const lines = items.map((li, idx) => {
         const prefix = isOrdered ? `${startAttr + idx}. ` : "- ";
         const indent = " ".repeat(prefix.length);
-        const body = serializeChildren(li, inTable)
+        const body = serializeChildren(li, inTable, allowAriaHidden)
           .trim()
           .replace(/\n{3,}/g, "\n\n")
           .split("\n")
@@ -1669,11 +2131,16 @@
           .join("\n");
         return `${prefix}${body}`;
       });
-      return `\n\n${lines.join("\n")}\n\n`;
+      const isNestedInLi = Boolean(
+        el.parentElement &&
+          el.parentElement.tagName &&
+          el.parentElement.tagName.toLowerCase() === "li"
+      );
+      return isNestedInLi ? `\n${lines.join("\n")}` : `\n\n${lines.join("\n")}\n\n`;
     }
 
     if (tag === "blockquote") {
-      const c = serializeChildren(el, inTable).trim();
+      const c = serializeChildren(el, inTable, allowAriaHidden).trim();
       if (!c) return "";
       const quoted = c
         .split("\n")
@@ -1687,13 +2154,13 @@
       return "";
     }
 
-    return serializeChildren(el, inTable);
+    return serializeChildren(el, inTable, allowAriaHidden);
   }
 
-  function serializeChildren(parent, inTable = false) {
+  function serializeChildren(parent, inTable = false, allowAriaHidden = false) {
     let out = "";
     for (const child of parent.childNodes) {
-      out += serializeInlineOrBlock(child, inTable);
+      out += serializeInlineOrBlock(child, inTable, allowAriaHidden);
     }
     return out;
   }
@@ -1781,7 +2248,7 @@
 
     const job = (async () => {
       try {
-        if (!imgEl.complete) {
+        if (!imgEl.complete && imgEl.loading !== "lazy") {
           await waitForCondition(() => imgEl.complete && imgEl.naturalWidth > 0, 1800, 90);
         }
         const w = imgEl.naturalWidth || imgEl.width || imgEl.clientWidth || 0;
@@ -1894,22 +2361,25 @@
   async function resolveResponseImagesAsync(respContainer) {
     const out = [];
     const mediaNodes = getCandidateMediaNodes(respContainer);
-    for (const el of mediaNodes) {
-      const tag = el.tagName.toLowerCase();
-      if (tag === "canvas") {
-        const w = el.width || el.clientWidth || 0;
-        const h = el.height || el.clientHeight || 0;
-        if (w >= 64 && h >= 64) {
-          try {
-            const url = rasterizeDrawableToWebp(el, w, h);
-            if (url && !out.includes(url)) out.push(url);
-          } catch {
-            // ignore
+    const results = await Promise.all(
+      mediaNodes.map(async (el) => {
+        const tag = el.tagName.toLowerCase();
+        if (tag === "canvas") {
+          const w = el.width || el.clientWidth || 0;
+          const h = el.height || el.clientHeight || 0;
+          if (w >= 64 && h >= 64) {
+            try {
+              return rasterizeDrawableToWebp(el, w, h);
+            } catch {
+              return null;
+            }
           }
+          return null;
         }
-        continue;
-      }
-      const converted = await convertImgElementToDataUrl(el);
+        return convertImgElementToDataUrl(el);
+      })
+    );
+    for (const converted of results) {
       if (converted && !out.includes(converted)) {
         out.push(converted);
       }
@@ -1947,8 +2417,17 @@
       const dedupKey = rawHref;
       if (seen.has(dedupKey)) return;
       seen.add(dedupKey);
+      const idxCarrier =
+        aEl.hasAttribute("data-citation-index")
+          ? aEl
+          : typeof aEl.closest === "function"
+          ? aEl.closest("[data-citation-index]")
+          : null;
+      const explicitIdx = idxCarrier
+        ? parseInt(idxCarrier.getAttribute("data-citation-index") || "", 10)
+        : NaN;
       citations.push({
-        index: citations.length + 1,
+        index: Number.isFinite(explicitIdx) && explicitIdx > 0 ? explicitIdx : citations.length + 1,
         title: title.slice(0, 100),
         url: rawHref,
         snippet,
@@ -2047,7 +2526,7 @@
     const panel = document.querySelector(
       'immersive-panel, code-immersive-panel, document-immersive-panel, canvas-panel, [data-test-id*="immersive-panel" i]'
     );
-    if (!panel || (panel.clientWidth === 0 && panel.offsetParent === null)) {
+    if (!panel || (panel.clientWidth === 0 && !isElementVisible(panel))) {
       return undefined;
     }
 
@@ -2064,7 +2543,65 @@
     const titleLines = titleEl ? extractCleanLines(titleEl) : [];
     const title = (titleLines[0] || "Gemini Canvas").slice(0, 100);
 
-    // 1. Check Monaco Editor lines (sorted visually top -> bottom)
+    // 1a. Read full non-virtualized Monaco model text first (prevents >40-line viewport truncation!)
+    const monacoEl = panel.querySelector(".monaco-editor");
+    if (
+      window.monaco &&
+      window.monaco.editor &&
+      (monacoEl || panel.tagName.toLowerCase().includes("code"))
+    ) {
+      try {
+        let model = null;
+        if (typeof window.monaco.editor.getEditors === "function") {
+          const editors = window.monaco.editor.getEditors() || [];
+          const matchedEd = editors.find((ed) => {
+            const dom = ed && typeof ed.getDomNode === "function" ? ed.getDomNode() : null;
+            return (
+              dom &&
+              (panel === dom ||
+                (typeof panel.contains === "function" && panel.contains(dom)))
+            );
+          });
+          if (matchedEd && typeof matchedEd.getModel === "function") {
+            model = matchedEd.getModel();
+          }
+        }
+        if (!model && typeof window.monaco.editor.getModels === "function") {
+          const models = window.monaco.editor.getModels() || [];
+          for (let i = models.length - 1; i >= 0; i--) {
+            const candidate = models[i];
+            if (candidate && typeof candidate.getValue === "function") {
+              const v = candidate.getValue();
+              if (typeof v === "string" && v.trim()) {
+                model = candidate;
+                break;
+              }
+            }
+          }
+        }
+        if (model && typeof model.getValue === "function") {
+          const fullCode = String(model.getValue() || "")
+            .replace(/\r\n/g, "\n")
+            .trimEnd();
+          if (fullCode.trim()) {
+            const modelLang =
+              typeof model.getLanguageId === "function" ? model.getLanguageId() : "";
+            return {
+              title,
+              content: fullCode,
+              language:
+                (modelLang && modelLang !== "plaintext" ? modelLang : "") ||
+                inferCanvasLanguageFromTitle(title, "") ||
+                "code",
+            };
+          }
+        }
+      } catch {
+        // fall through to DOM line scraping
+      }
+    }
+
+    // 1b. Fallback: Monaco Editor DOM lines (sorted visually top -> bottom)
     const monacoLines = Array.from(panel.querySelectorAll(".monaco-editor .view-lines .view-line"));
     if (monacoLines.length > 0) {
       const sorted = monacoLines
@@ -2083,7 +2620,35 @@
       }
     }
 
-    // 2. Check CodeMirror 6 lines
+    // 2a. Read full non-virtualized CodeMirror 6 state doc via cmView first
+    const cmContentEl = panel.querySelector(".cm-editor .cm-content, .cm-content");
+    const cmEditorEl = panel.querySelector(".cm-editor");
+    if (cmContentEl || cmEditorEl) {
+      try {
+        const cmViewRef =
+          (cmContentEl && cmContentEl.cmView && (cmContentEl.cmView.view || cmContentEl.cmView)) ||
+          (cmEditorEl && cmEditorEl.cmView && (cmEditorEl.cmView.view || cmEditorEl.cmView)) ||
+          (cmEditorEl && cmEditorEl.view);
+        const docObj = cmViewRef && cmViewRef.state ? cmViewRef.state.doc : null;
+        if (docObj && typeof docObj.toString === "function") {
+          const fullCmCode = String(docObj.toString() || "")
+            .replace(/\r\n/g, "\n")
+            .trimEnd();
+          if (fullCmCode.trim()) {
+            const langAttr = cmContentEl ? cmContentEl.getAttribute("data-language") || "" : "";
+            return {
+              title,
+              content: fullCmCode,
+              language: langAttr || inferCanvasLanguageFromTitle(title, "") || "code",
+            };
+          }
+        }
+      } catch {
+        // fall through to .cm-line DOM scraping
+      }
+    }
+
+    // 2b. Fallback: CodeMirror 6 DOM lines
     const cmLines = Array.from(panel.querySelectorAll(".cm-editor .cm-content .cm-line"));
     if (cmLines.length > 0) {
       const code = cmLines
@@ -2091,8 +2656,7 @@
         .join("\n")
         .trimEnd();
       if (code.trim()) {
-        const cmContent = panel.querySelector(".cm-content");
-        const langAttr = cmContent ? cmContent.getAttribute("data-language") || "" : "";
+        const langAttr = cmContentEl ? cmContentEl.getAttribute("data-language") || "" : "";
         return {
           title,
           content: code,
@@ -2154,9 +2718,10 @@
       (el) => !thoughtEls.some((other) => other !== el && el.contains(other))
     );
     if (leafThoughtEls.length > 0) {
+      // Allow aria-hidden="true" descendants inside <model-thoughts> so collapsed thoughts extract cleanly
       thinking = leafThoughtEls
         .map((el) =>
-          serializeChildren(el, false)
+          serializeChildren(el, false, true)
             .replace(/[ \t]+\n/g, "\n")
             .replace(/\n{3,}/g, "\n\n")
             .trim()
@@ -2216,20 +2781,193 @@
     };
   }
 
+  const EXT_TO_MIME = {
+    pdf: "application/pdf",
+    txt: "text/plain",
+    md: "text/markdown",
+    csv: "text/csv",
+    json: "application/json",
+    xml: "application/xml",
+    html: "text/html",
+    htm: "text/html",
+    css: "text/css",
+    js: "text/javascript",
+    ts: "text/plain",
+    tsx: "text/plain",
+    jsx: "text/plain",
+    py: "text/x-python",
+    rs: "text/plain",
+    go: "text/plain",
+    java: "text/plain",
+    c: "text/plain",
+    cpp: "text/plain",
+    zip: "application/zip",
+    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    mp3: "audio/mpeg",
+    wav: "audio/wav",
+    mp4: "video/mp4",
+  };
+
+  function extractPreservedUserText(rootEl) {
+    if (!rootEl) return "";
+    const BLOCK_TAGS = new Set([
+      "p",
+      "div",
+      "pre",
+      "li",
+      "tr",
+      "blockquote",
+      "h1",
+      "h2",
+      "h3",
+      "h4",
+      "h5",
+      "h6",
+      "section",
+      "article",
+    ]);
+
+    const walk = (n) => {
+      if (!n) return "";
+      if (n.nodeType === Node.TEXT_NODE) {
+        const val = (n.nodeValue || "").replace(/\u00a0/g, " ");
+        const trimmedLower = val.trim().toLowerCase();
+        if (trimmedLower && ICON_LIGATURES.has(trimmedLower)) return "";
+        return val;
+      }
+      if (n.nodeType !== Node.ELEMENT_NODE) return "";
+      const tag = n.tagName.toLowerCase();
+      if (tag === "br") return "\n";
+      if (
+        tag === "button" ||
+        tag === "mat-icon" ||
+        tag === "gem-icon" ||
+        tag === "svg" ||
+        tag === "style" ||
+        tag === "script" ||
+        tag === "user-query-file-preview" ||
+        tag === "uploader-file-preview" ||
+        (n.classList &&
+          (n.classList.contains("file-preview") ||
+            n.classList.contains("mat-icon") ||
+            n.classList.contains("google-symbols") ||
+            n.classList.contains("lumi-symbols") ||
+            n.classList.contains("cdk-visually-hidden")))
+      ) {
+        return "";
+      }
+      let inner = "";
+      if (n.childNodes && n.childNodes.length > 0) {
+        for (const ch of n.childNodes) {
+          inner += walk(ch);
+        }
+      } else {
+        inner = (n.innerText || n.textContent || "").replace(/\u00a0/g, " ");
+      }
+      if (BLOCK_TAGS.has(tag)) {
+        return `${inner}\n`;
+      }
+      return inner;
+    };
+
+    const raw = walk(rootEl)
+      .replace(/\r\n/g, "\n")
+      .replace(/[ \t]+\n/g, "\n")
+      .replace(/^\n+|\n+$/g, "");
+    if (!raw.includes("\n")) {
+      return raw.trim();
+    }
+    return raw;
+  }
+
+  function scrapeUserQueryFiles(userNode, turnIdx) {
+    if (!userNode || typeof userNode.querySelectorAll !== "function") return [];
+    const rawChips = Array.from(
+      userNode.querySelectorAll(
+        'user-query-file-preview, uploader-file-preview, .file-preview, [data-test-id*="file-preview" i]'
+      )
+    );
+    const chips = rawChips.filter(
+      (el) =>
+        !rawChips.some(
+          (other) => other !== el && typeof other.contains === "function" && other.contains(el)
+        )
+    );
+    const files = [];
+    const seenNames = new Set();
+
+    chips.forEach((chip, fIdx) => {
+      const nameEl =
+        typeof chip.querySelector === "function"
+          ? chip.querySelector(
+              '.file-name, .title, .filename, [data-test-id*="file-name" i], [data-test-id*="filename" i]'
+            )
+          : null;
+      const parts = extractLeafParts(chip);
+      const rawName =
+        (nameEl && nameEl.textContent ? nameEl.textContent.trim() : "") ||
+        (typeof chip.getAttribute === "function" &&
+          (chip.getAttribute("aria-label") || chip.getAttribute("title") || "").trim()) ||
+        parts[0] ||
+        "";
+      const cleanName = rawName.replace(/^(remove|删除|打开|open)\s+/i, "").trim();
+      if (!cleanName) {
+        // Skip pure image thumbnails that have no filename metadata
+        if (typeof chip.querySelector === "function" && chip.querySelector("img[src]")) {
+          return;
+        }
+        return;
+      }
+      if (seenNames.has(cleanName)) return;
+      seenNames.add(cleanName);
+
+      const extMatch = cleanName.match(/\.([a-zA-Z0-9]{1,8})$/);
+      const ext = extMatch ? extMatch[1].toLowerCase() : "";
+      const typeHint = (parts[1] || "").trim().toLowerCase();
+      const mimeType =
+        EXT_TO_MIME[ext] ||
+        EXT_TO_MIME[typeHint] ||
+        (typeHint === "pdf" ? "application/pdf" : "application/octet-stream");
+
+      files.push({
+        id: `web_file_${turnIdx}_${fIdx}_${Date.now()}`,
+        name: cleanName,
+        mimeType,
+        dataUrl: "",
+      });
+    });
+
+    return files;
+  }
+
   async function scrapeFullThreadMessages() {
     const messages = [];
     if (isNotebookHost) {
-      const turns = Array.from(
+      const rawTurns = Array.from(
         document.querySelectorAll(".from-user-container, .to-user-container, chat-message")
+      );
+      const turns = rawTurns.filter(
+        (el) =>
+          !rawTurns.some(
+            (other) => other !== el && typeof other.contains === "function" && other.contains(el)
+          )
       );
       for (let idx = 0; idx < turns.length; idx++) {
         const node = turns[idx];
         const isUser =
           node.classList.contains("from-user-container") ||
           node.classList.contains("user-message") ||
-          node.getAttribute("data-message-author") === "user";
+          node.getAttribute("data-message-author") === "user" ||
+          Boolean(
+            typeof node.querySelector === "function" &&
+              node.querySelector(
+                ".from-user-container, .user-message, [data-message-author='user']"
+              )
+          );
         if (isUser) {
-          const txt = extractCleanLines(node).join("\n").trim();
+          const txt = extractPreservedUserText(node) || extractCleanLines(node).join("\n").trim();
           if (txt) {
             messages.push({
               id: `nb_u_${idx}_${Date.now()}`,
@@ -2268,26 +3006,39 @@
 
       if (tag === "user-query") {
         const qEl = node.querySelector(".query-text, .user-query-text") || node;
-        const txt = extractCleanLines(qEl).join("\n").trim();
+        const txt = extractPreservedUserText(qEl);
+        const scrapedFiles = scrapeUserQueryFiles(node, idx);
         const rawImgEls = Array.from(node.querySelectorAll("img[src]")).filter(
           (im) => !isLikelyDecorativeOrAvatarImg(im)
         );
+        const convertedImgs = await Promise.all(
+          rawImgEls.map((im) => convertImgElementToDataUrl(im))
+        );
         const imgs = [];
-        for (const im of rawImgEls) {
-          const converted = await convertImgElementToDataUrl(im);
+        for (const converted of convertedImgs) {
           if (converted && !imgs.includes(converted)) imgs.push(converted);
         }
-        if (txt || imgs.length > 0) {
+        if (txt || imgs.length > 0 || scrapedFiles.length > 0) {
           messages.push({
             id: `web_u_${idx}_${Date.now()}`,
             role: "user",
             content: txt,
             images: imgs.length > 0 ? imgs : undefined,
+            files: scrapedFiles.length > 0 ? scrapedFiles : undefined,
             createdAt: Date.now(),
           });
         }
       } else {
-        const { markdown, thinking, citations, canvas } = extractResponsePayload(node, isLastTurn);
+        const includeCanvas =
+          isLastTurn &&
+          Boolean(
+            typeof node.querySelector === "function" &&
+              node.querySelector('immersive-entry-chip, [data-test-id*="immersive-chip" i]')
+          );
+        const { markdown, thinking, citations, canvas } = extractResponsePayload(
+          node,
+          includeCanvas
+        );
         const generatedImages = await resolveResponseImagesAsync(node);
         if (markdown || thinking || generatedImages.length > 0 || canvas) {
           messages.push({
@@ -2473,6 +3224,65 @@
     return null;
   }
 
+  // ---- Cross-Page Navigation Stash via Rust Host (`gemini-stash-pending-nav` / `resumePendingNav`) ----
+  const PENDING_NAV_STORAGE_KEY = "__COMPANION_PENDING_NAV__";
+  const resumedNavKeys = new Set();
+  let activePendingNavPromise = null;
+
+  function clearSessionStoragePendingNav() {
+    try {
+      sessionStorage.removeItem(PENDING_NAV_STORAGE_KEY);
+      sessionStorage.removeItem("__COMPANION_PENDING_PROMPT__");
+      sessionStorage.removeItem("__COMPANION_PENDING_THREAD__");
+      sessionStorage.removeItem("__COMPANION_AUTO_SYNC_NB__");
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  function computeNavDedupKey(envelope) {
+    if (!envelope || typeof envelope !== "object") return "";
+    if (envelope.navId) return String(envelope.navId);
+    const p = envelope.payload;
+    if (envelope.kind === "prompt" && p && p.requestId) {
+      return `prompt:${p.requestId}`;
+    }
+    if (envelope.kind === "thread" && p) {
+      return `thread:${p.kind || ""}:${p.title || ""}:${normalizeComparableUrl(location.href)}`;
+    }
+    if (envelope.kind === "auto_sync_nb") {
+      return `auto_sync_nb:${normalizeComparableUrl(location.href)}`;
+    }
+    return `${envelope.kind || "unknown"}:${JSON.stringify(p || {}).slice(0, 120)}`;
+  }
+
+  function stashPendingNavigation(kind, payload, targetHref) {
+    const navId = `nav_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const envelope = {
+      kind,
+      payload,
+      navId,
+      createdAt: Date.now(),
+    };
+    emitEvent("gemini-stash-pending-nav", envelope);
+
+    // Keep tiny (< 64KB) same-origin sessionStorage fallback only
+    try {
+      clearSessionStoragePendingNav();
+      const targetOrigin = targetHref
+        ? new URL(targetHref, location.origin).origin
+        : location.origin;
+      if (targetOrigin === location.origin) {
+        const serialized = JSON.stringify(envelope);
+        if (serialized.length < 65536) {
+          sessionStorage.setItem(PENDING_NAV_STORAGE_KEY, serialized);
+        }
+      }
+    } catch {
+      // ignore QuotaExceededError or cross-origin storage errors
+    }
+  }
+
   async function alignToUrlInternal(rawUrl, options = {}) {
     const { emitThreadLoaded = false, pendingPromptPayload = null } = options;
     if (!rawUrl || typeof rawUrl !== "string") return { navigatedFullPage: false };
@@ -2484,11 +3294,9 @@
       return { navigatedFullPage: false };
     }
 
-    const allowedHost =
-      parsedTarget.hostname.endsWith("gemini.google.com") ||
-      parsedTarget.hostname.endsWith("notebook.google.com") ||
-      parsedTarget.hostname.endsWith("notebooklm.google.com");
-    if (!allowedHost) return { navigatedFullPage: false };
+    if (!isAllowedCompanionHost(parsedTarget.hostname)) {
+      return { navigatedFullPage: false };
+    }
 
     const targetNorm = normalizeComparableUrl(parsedTarget.href);
     const currentNorm = normalizeComparableUrl(location.href);
@@ -2509,15 +3317,17 @@
           await ensureGeminiSidenavExpanded();
           spaAnchor = findMatchingSpaAnchor(targetNorm);
         }
-        // If target is fresh /app home, click New Chat button for instant SPA reset
-        if (!spaAnchor && isGeminiHost && /^\/app\/?$/.test(parsedTarget.pathname)) {
+        // If target is fresh /app home (including /u/<n>/app), click New Chat button for instant SPA reset
+        const targetCleanPath = stripGoogleAccountPrefix(parsedTarget.pathname);
+        if (!spaAnchor && isGeminiHost && /^\/app\/?$/.test(targetCleanPath)) {
           const newBtn = document.querySelector(
             '[data-test-id="new-chat-button"] button, a[aria-label*="New chat" i], button[aria-label*="New chat" i], a[aria-label*="发起新对话"], button[aria-label*="新对话"]'
           );
           if (newBtn) {
             newBtn.click();
             await waitForCondition(
-              () => /^\/app\/?$/.test(location.pathname) && findComposer(),
+              () =>
+                /^\/app\/?$/.test(stripGoogleAccountPrefix(location.pathname)) && findComposer(),
               2200,
               90
             );
@@ -2536,7 +3346,9 @@
           );
           await sleep(120);
           if (emitThreadLoaded) {
-            const isNb = location.pathname.startsWith("/notebook/") || isNotebookHost;
+            const isNb =
+              stripGoogleAccountPrefix(location.pathname).startsWith("/notebook/") ||
+              isNotebookHost;
             const messages = await scrapeFullThreadMessages();
             const pastChats = isNb ? scrapeNotebookPastChats() : [];
             emitEvent("gemini-thread-loaded", {
@@ -2552,19 +3364,21 @@
         }
       }
 
-      // Fallback: Full-page navigation via location.href
+      // Fallback: Full-page navigation via Rust host stash + location.href
       if (pendingPromptPayload) {
-        sessionStorage.setItem(
-          "__COMPANION_PENDING_PROMPT__",
-          JSON.stringify({ ...pendingPromptPayload, _resumedFromNav: true })
+        stashPendingNavigation(
+          "prompt",
+          { ...pendingPromptPayload, _resumedFromNav: true },
+          parsedTarget.href
         );
       } else if (emitThreadLoaded) {
         const isNb =
-          parsedTarget.pathname.startsWith("/notebook/") ||
+          stripGoogleAccountPrefix(parsedTarget.pathname).startsWith("/notebook/") ||
           parsedTarget.hostname.includes("notebook");
-        sessionStorage.setItem(
-          "__COMPANION_PENDING_THREAD__",
-          JSON.stringify({ kind: isNb ? "notebook" : "chat", title: "" })
+        stashPendingNavigation(
+          "thread",
+          { kind: isNb ? "notebook" : "chat", title: "" },
+          parsedTarget.href
         );
       }
       location.href = parsedTarget.href;
@@ -2646,13 +3460,15 @@
     }
 
     if (!clicked && gem.href) {
-      const fullHref = gem.href.startsWith("/")
-        ? `https://gemini.google.com${gem.href}`
-        : gem.href;
-      sessionStorage.setItem(
-        "__COMPANION_PENDING_THREAD__",
-        JSON.stringify({ kind: "chat", title: gem.title || "Gem" })
-      );
+      const acctPrefix = getActiveAccountPrefix();
+      const relPath =
+        gem.href.startsWith("/") && acctPrefix && !/^\/u\/\d+(?=\/|$)/.test(gem.href)
+          ? `${acctPrefix}${gem.href}`
+          : gem.href;
+      const fullHref = relPath.startsWith("/")
+        ? `https://gemini.google.com${relPath}`
+        : relPath;
+      stashPendingNavigation("thread", { kind: "chat", title: gem.title || "Gem" }, fullHref);
       location.href = fullHref;
       return;
     }
@@ -2699,13 +3515,14 @@
     }
 
     if (item.action === "goto_notebook_hub") {
-      sessionStorage.setItem("__COMPANION_AUTO_SYNC_NB__", "1");
-      location.href = "https://notebook.google.com/";
+      const nbHubUrl = `https://notebook.google.com${getActiveAccountPrefix()}/`;
+      stashPendingNavigation("auto_sync_nb", { sync: true }, nbHubUrl);
+      location.href = nbHubUrl;
       return;
     }
     if (item.action === "goto_gemini_home") {
       lastActiveNotebook = null;
-      location.href = "https://gemini.google.com/app";
+      location.href = getGeminiAppHomeUrl();
       return;
     }
 
@@ -2734,13 +3551,14 @@
         }
         triggerRealisticClick(innerTarget);
       } else if (item.href) {
-        sessionStorage.setItem(
-          "__COMPANION_PENDING_THREAD__",
-          JSON.stringify({
+        stashPendingNavigation(
+          "thread",
+          {
             kind: "notebook",
             title: item.title || "Notebook 对话",
             notebookTitle: item.notebookTitle,
-          })
+          },
+          item.href
         );
         location.href = item.href;
         return;
@@ -2795,7 +3613,7 @@
       item.action === "sync_notebook_past_chats"
     ) {
       const nbTitle = item.notebookTitle || (lastActiveNotebook && lastActiveNotebook.title);
-      const onNotebookRoute = location.pathname.startsWith("/notebook/");
+      const onNotebookRoute = stripGoogleAccountPrefix(location.pathname).startsWith("/notebook/");
       let pastChats =
         item.action === "sync_notebook_past_chats" && onNotebookRoute
           ? scrapeNotebookPastChats()
@@ -2826,7 +3644,11 @@
             domKey: nbEl.getAttribute("data-companion-key") || undefined,
             url: nbEl.href || location.href,
           };
-          await waitForCondition(() => location.pathname.startsWith("/notebook/"), 1200, 90);
+          await waitForCondition(
+            () => stripGoogleAccountPrefix(location.pathname).startsWith("/notebook/"),
+            1200,
+            90
+          );
         }
       }
 
@@ -2878,9 +3700,14 @@
         triggerRealisticClick(spaAnchor);
         clicked = true;
       } else {
-        sessionStorage.setItem(
-          "__COMPANION_PENDING_THREAD__",
-          JSON.stringify({ kind: item.kind, title: item.title })
+        stashPendingNavigation(
+          "thread",
+          {
+            kind: item.kind,
+            title: item.title,
+            notebookTitle: item.kind === "notebook" ? item.title : undefined,
+          },
+          item.href
         );
         location.href = item.href;
         return;
@@ -2925,17 +3752,28 @@
   function checkAuthState() {
     const composer = findComposer();
     const signInBtn = document.querySelector(
-      'a[href*="accounts.google.com/ServiceLogin"], a[aria-label^="Sign in" i], a[aria-label^="登录"]'
+      'a[href*="accounts.google.com/ServiceLogin"], a[aria-label^="Sign in" i], a[aria-label^="登录"], button[aria-label^="Sign in" i], button[aria-label^="登录"]'
     );
-    const avatar = document.querySelector(
-      'a[aria-label*="Google Account" i], a[aria-label*="Google 账号"], img[src*="googleusercontent.com"]'
+    const hasVisibleSignIn = Boolean(signInBtn && isElementVisible(signInBtn));
+
+    const accountLink = document.querySelector(
+      'a[aria-label*="Google Account" i], button[aria-label*="Google Account" i], a[aria-label*="Google 账号"], button[aria-label*="Google 账号"]'
     );
+    const avatarImg = Array.from(
+      document.querySelectorAll('img[src*="googleusercontent.com"]')
+    ).find((img) =>
+      /googleusercontent\.com\/(a|ogw)\//i.test(img.getAttribute("src") || img.src || "")
+    );
+    const avatar = accountLink || avatarImg || null;
+
     const onNotebookDashboard =
-      isNotebookHost && !location.pathname.includes("/notebook/") && Boolean(avatar || !signInBtn);
+      isNotebookHost &&
+      !stripGoogleAccountPrefix(location.pathname).includes("/notebook/") &&
+      Boolean(avatar || !hasVisibleSignIn);
 
     const loggedIn =
-      (Boolean(composer) && (Boolean(avatar) || !signInBtn)) || onNotebookDashboard;
-    const hasGuestComposer = Boolean(composer) && Boolean(signInBtn) && !avatar;
+      (Boolean(composer) && (Boolean(avatar) || !hasVisibleSignIn)) || onNotebookDashboard;
+    const hasGuestComposer = Boolean(composer) && hasVisibleSignIn && !avatar;
 
     return {
       ready: Boolean(composer) || onNotebookDashboard,
@@ -2975,7 +3813,7 @@
     "video/mp4": "mp4",
   };
 
-  function dataUrlToFile(dataUrl, index, customName, customMime) {
+  async function dataUrlToFile(dataUrl, index, customName, customMime) {
     if (!dataUrl || typeof dataUrl !== "string") {
       throw new Error("Invalid file dataUrl");
     }
@@ -2994,6 +3832,34 @@
       }
     }
 
+    const resolveFinalName = (effectiveMime) => {
+      const trimmed = (customName || "").trim();
+      if (trimmed) return trimmed;
+      const ext =
+        MIME_EXT_MAP[effectiveMime.toLowerCase()] ||
+        (effectiveMime.startsWith("image/")
+          ? effectiveMime.split("/")[1].replace(/[^a-z0-9]/gi, "")
+          : "bin");
+      return `companion_upload_${Date.now()}_${index}.${ext || "bin"}`;
+    };
+
+    // Fast non-blocking native decode via fetch(dataUrl).blob()
+    if (dataUrl.startsWith("data:") && typeof fetch === "function") {
+      try {
+        const res = await fetch(dataUrl);
+        if (res.ok) {
+          const blob = await res.blob();
+          const finalMime = customMime || blob.type || mime || "application/octet-stream";
+          return new File([blob], resolveFinalName(finalMime), {
+            type: finalMime,
+            lastModified: Date.now(),
+          });
+        }
+      } catch {
+        // fall back to atob decoding below
+      }
+    }
+
     if (!mime) mime = "application/octet-stream";
     const bstr = atob(base64Body);
     const u8 = new Uint8Array(bstr.length);
@@ -3001,33 +3867,45 @@
       u8[i] = bstr.charCodeAt(i);
     }
 
-    let finalName = (customName || "").trim();
-    if (!finalName) {
-      const ext =
-        MIME_EXT_MAP[mime.toLowerCase()] ||
-        (mime.startsWith("image/") ? mime.split("/")[1].replace(/[^a-z0-9]/gi, "") : "bin");
-      finalName = `companion_upload_${Date.now()}_${index}.${ext || "bin"}`;
-    }
-
-    return new File([u8], finalName, { type: mime, lastModified: Date.now() });
+    return new File([u8], resolveFinalName(mime), {
+      type: mime,
+      lastModified: Date.now(),
+    });
   }
 
   function countAttachmentPreviews() {
     return document.querySelectorAll(
-      "uploader-file-preview, .file-preview, .attachment-preview, .uploaded-file, rich-textarea img, .xap-filednd-preview"
+      "uploader-file-preview, user-query-file-preview, .file-preview, .attachment-preview, .uploaded-file, rich-textarea img:not(.avatar), .xap-filednd-preview, query-box .attachment-chip, [data-test-id*='file-preview' i]"
     ).length;
   }
 
   function isUploadingAttachmentsNow() {
-    const spinner = document.querySelector(
-      'uploader-file-preview [role="progressbar"], .file-preview [role="progressbar"], uploader mat-progress-spinner, .file-upload-spinner, [aria-label*="Uploading" i], [aria-label*="正在上传"]'
+    const spinners = document.querySelectorAll(
+      'uploader-file-preview [role="progressbar"], uploader-file-preview mat-progress-spinner, uploader-file-preview mat-spinner, .file-preview [role="progressbar"], .file-preview mat-progress-spinner, uploader mat-progress-spinner, .file-upload-spinner, [aria-label*="Uploading" i], [aria-label*="正在上传"]'
     );
-    return Boolean(spinner && spinner.offsetParent !== null);
+    for (const spinner of spinners) {
+      if (isElementVisible(spinner)) return true;
+    }
+    return false;
   }
 
-  function tryAssignFileInput(dt) {
-    const fileInputs = Array.from(document.querySelectorAll('input[type="file"]'));
-    for (const input of fileInputs) {
+  function tryAssignFileInput(dt, hasNonImageFiles) {
+    const scopedInputs = Array.from(
+      document.querySelectorAll(
+        'rich-textarea input[type="file"], uploader input[type="file"], .input-area-container input[type="file"], query-box input[type="file"], chat-panel input[type="file"]'
+      )
+    );
+    const allInputs = Array.from(document.querySelectorAll('input[type="file"]'));
+    const ordered = [...scopedInputs];
+    for (const inp of allInputs) {
+      if (!ordered.includes(inp)) ordered.push(inp);
+    }
+
+    for (const input of ordered) {
+      const accept = (input.getAttribute("accept") || "").toLowerCase();
+      if (hasNonImageFiles && accept && accept.includes("image/") && !accept.includes("pdf") && !accept.includes("*/*")) {
+        continue;
+      }
       try {
         const nativeFilesSetter = Object.getOwnPropertyDescriptor(
           window.HTMLInputElement.prototype,
@@ -3093,12 +3971,12 @@
       if (detectedPaste) attached = true;
     }
 
-    // 2. For PDFs / code / documents (or if paste didn't attach), try existing <input type="file">
+    // 2. For PDFs / code / documents (or if paste didn't attach), try composer/uploader <input type="file">
     if (!attached) {
-      if (tryAssignFileInput(dt)) {
+      if (tryAssignFileInput(dt, !allImages)) {
         const detectedInput = await waitForCondition(
           () => countAttachmentPreviews() > baselinePreviews || isUploadingAttachmentsNow(),
-          600,
+          650,
           80
         );
         if (detectedInput) attached = true;
@@ -3114,7 +3992,7 @@
       dispatchSyntheticDrop(dropTarget, dt);
       const detectedDrop = await waitForCondition(
         () => countAttachmentPreviews() > baselinePreviews || isUploadingAttachmentsNow(),
-        650,
+        700,
         80
       );
       if (detectedDrop) attached = true;
@@ -3129,21 +4007,40 @@
           clipboardData: dt,
         })
       );
-      await sleep(300);
+      const detectedFallbackPaste = await waitForCondition(
+        () => countAttachmentPreviews() > baselinePreviews || isUploadingAttachmentsNow(),
+        600,
+        80
+      );
+      if (detectedFallbackPaste) attached = true;
     }
 
-    // Wait dynamically until upload progressbar clears and send button can activate (up to 20s for large PDFs)
-    await sleep(240);
+    // Wait dynamically while upload spinners run and verify preview chip mounted (up to 20s for large PDFs)
+    await sleep(220);
+    let settledChecks = 0;
     const waitStart = Date.now();
     while (Date.now() - waitStart < 20000) {
       const uploading = isUploadingAttachmentsNow();
-      const sendBtn = findSendButton();
-      if (!uploading && (!sendBtn || isButtonEnabled(sendBtn))) {
-        break;
+      const hasPreview = countAttachmentPreviews() > baselinePreviews;
+      if (!uploading && (hasPreview || Date.now() - waitStart > 1400)) {
+        settledChecks += 1;
+        if (settledChecks >= 2) break;
+      } else {
+        settledChecks = 0;
       }
-      await sleep(160);
+      await sleep(140);
     }
-    await sleep(120);
+
+    if (countAttachmentPreviews() <= baselinePreviews) {
+      const bannerErr = detectWebErrorBanner();
+      throw new Error(
+        bannerErr ||
+          (isNotebookHost
+            ? "NotebookLM 对话框暂不支持直接上传附件，请在网页端左侧添加知识源后提问。"
+            : "未能将附件上传至输入框，请打开网页会话窗检查文件格式或大小限制。")
+      );
+    }
+    await sleep(100);
   }
 
   function hasExpectedComposerText(composer, normalized) {
@@ -3358,7 +4255,11 @@
       auth = checkAuthState();
     }
 
-    if (isNotebookHost && !location.pathname.includes("/notebook/") && !sessionWebUrl) {
+    if (
+      isNotebookHost &&
+      !stripGoogleAccountPrefix(location.pathname).includes("/notebook/") &&
+      !sessionWebUrl
+    ) {
       emitEvent("gemini-stream-event", {
         requestId,
         type: "error",
@@ -3409,7 +4310,7 @@
         }
       }
 
-      if (model && !isNotebookHost) {
+      if (model && model.trim().toLowerCase() !== "gemini" && !isNotebookHost) {
         const curBadge = detectCurrentModelBadge();
         if (curBadge && !isModelAlreadyActive(curBadge, model)) {
           await switchModelInternal(model);
@@ -3429,25 +4330,26 @@
         sessionWebUrl: location.href,
       });
 
-      // Assemble all image + arbitrary file attachments
+      // Assemble all image + arbitrary file attachments asynchronously
       const allFileObjs = [];
       if (Array.isArray(images)) {
-        images.forEach((imgUrl, idx) => {
+        for (let idx = 0; idx < images.length; idx++) {
           try {
-            allFileObjs.push(dataUrlToFile(imgUrl, idx));
+            allFileObjs.push(await dataUrlToFile(images[idx], idx));
           } catch (e) {
             console.warn("[GeminiBridge] Failed converting image:", e);
           }
-        });
+        }
       }
       if (Array.isArray(files)) {
-        files.forEach((fileSpec, idx) => {
-          if (!fileSpec || !fileSpec.dataUrl) return;
+        for (let idx = 0; idx < files.length; idx++) {
+          const fileSpec = files[idx];
+          if (!fileSpec || !fileSpec.dataUrl) continue;
           try {
             allFileObjs.push(
-              dataUrlToFile(
+              await dataUrlToFile(
                 fileSpec.dataUrl,
-                images.length + idx,
+                (Array.isArray(images) ? images.length : 0) + idx,
                 fileSpec.name,
                 fileSpec.mimeType
               )
@@ -3455,7 +4357,7 @@
           } catch (e) {
             console.warn("[GeminiBridge] Failed converting file:", e);
           }
-        });
+        }
       }
 
       if (allFileObjs.length > 0) {
@@ -3572,6 +4474,7 @@
       const streamStart = Date.now();
       let lastActivityAt = streamStart;
       let lastGeneratingSeenAt = streamStart;
+      let sawDeepResearchInTurn = isDeepResearchActiveNow();
 
       await new Promise((resolveStream) => {
         let throttleTimer = null;
@@ -3599,7 +4502,17 @@
           }
 
           lastInspectAt = Date.now();
-          if (lastInspectAt - streamStart > 240000) {
+          const generatingNowCheck = isGeneratingNow();
+          if (isDeepResearchActiveNow()) {
+            sawDeepResearchInTurn = true;
+          }
+          const maxStreamDurationMs =
+            generatingNowCheck ||
+            sawDeepResearchInTurn ||
+            lastInspectAt - lastGeneratingSeenAt < 10000
+              ? 480000
+              : 240000;
+          if (lastInspectAt - streamStart > maxStreamDurationMs) {
             finishLoop();
             return;
           }
@@ -3696,7 +4609,7 @@
           targetResp =
             freshCandidates.length > 0 ? freshCandidates[freshCandidates.length - 1] : null;
 
-          const generating = isGeneratingNow();
+          const generating = generatingNowCheck;
           if (generating) {
             lastGeneratingSeenAt = lastInspectAt;
           }
@@ -3763,9 +4676,17 @@
                 Boolean(lastEmittedMd.trim()) ||
                 lastImgCount > 0 ||
                 Boolean(lastCanvasSig);
+              const hasCompletionActions = hasResponseCompletionActions(targetResp);
 
-              // Distinguish thinking-only (>= 3200ms quiet) vs body present (>= 1100ms quiet)
-              const requiredQuietMs = hasMainBody ? 1150 : 3300;
+              // Require turn completion action bar (thumb_up/content_copy/refresh) for fast 1150ms exit;
+              // otherwise require >= 5200ms quiet so multi-step tool/Canvas/Deep-Research pauses never truncate!
+              const requiredQuietMs = hasMainBody
+                ? hasCompletionActions
+                  ? 1150
+                  : 5200
+                : hasCompletionActions
+                ? 3300
+                : 5500;
               if (quietMs >= requiredQuietMs) {
                 finishLoop();
                 return;
@@ -3807,7 +4728,7 @@
         };
 
         const observeRoot =
-          document.querySelector("chat-window, chat-panel, main") || document.body;
+          document.querySelector("chat-app, main") || document.body;
         const observer = new MutationObserver(scheduleThrottledInspect);
         observer.observe(observeRoot, {
           childList: true,
@@ -3818,6 +4739,7 @@
             "class",
             "aria-label",
             "aria-busy",
+            "aria-hidden",
             "disabled",
             "aria-disabled",
             "src",
@@ -3883,6 +4805,10 @@
         type: "error",
         message: err && err.message ? err.message : String(err),
       });
+    } finally {
+      if (activeStreamAbort === streamToken) {
+        activeStreamAbort = null;
+      }
     }
   }
 
@@ -3892,6 +4818,7 @@
       if (typeof activeStreamAbort.cleanup === "function") {
         activeStreamAbort.cleanup();
       }
+      activeStreamAbort = null;
     }
     const stopSelectors = [
       'button[aria-label*="Stop" i]',
@@ -3899,10 +4826,21 @@
       "button.stop-button",
       "button.send-button.stop",
       '[data-test-id*="stop" i] button',
+      'button[data-test-id*="stop" i]',
+      'button gem-icon[fonticon="stop"]',
+      'button gem-icon[data-mat-icon-name="stop"]',
+      'button mat-icon[fonticon="stop"]',
+      'button mat-icon[data-mat-icon-name="stop"]',
     ];
     for (const sel of stopSelectors) {
-      const btn = document.querySelector(sel);
-      if (btn && btn.offsetParent !== null) {
+      const el = document.querySelector(sel);
+      if (!el) continue;
+      const btn = (typeof el.closest === "function" && el.closest("button")) || el;
+      if (
+        btn &&
+        !(typeof btn.closest === "function" && btn.closest("tts-control")) &&
+        isElementVisible(btn)
+      ) {
         btn.click();
         break;
       }
@@ -3915,10 +4853,11 @@
       if (typeof activeStreamAbort.cleanup === "function") {
         activeStreamAbort.cleanup();
       }
+      activeStreamAbort = null;
     }
     lastActiveNotebook = null;
     if (isNotebookHost) {
-      location.href = "https://gemini.google.com/app";
+      location.href = getGeminiAppHomeUrl();
       return;
     }
     const newChatBtn = document.querySelector(
@@ -3927,13 +4866,14 @@
     if (newChatBtn) {
       newChatBtn.click();
     } else {
-      location.href = "https://gemini.google.com/app";
+      location.href = getGeminiAppHomeUrl();
     }
   }
 
   // ---- Native Gemini Listen / Web Speech TTS Integration (P2-4) ----
   let activeNativeTtsButton = null;
   let ttsMonitorTimer = null;
+  let ttsSessionSeq = 0;
 
   function clearTtsMonitor(emitFalse = true) {
     if (ttsMonitorTimer) {
@@ -3964,33 +4904,62 @@
     return false;
   }
 
-  function findNativeListenButtonForText(targetText) {
+  function stripMarkdownForSpeech(md) {
+    return String(md || "")
+      .replace(/`{3,}[\s\S]*?`{3,}/g, " ")
+      .replace(/\\\$/g, "§§DOLLAR§§")
+      .replace(/\$\$[\s\S]*?\$\$/g, " ")
+      .replace(/\$[^$\n]+\$/g, " ")
+      .replace(/§§DOLLAR§§/g, "$")
+      .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
+      .replace(/\[([^\]]+)\]\((?:[^()\s]+|\([^)]*\))*\)/g, "$1")
+      .replace(/\[\d{1,3}\]/g, "")
+      .replace(/^#{1,6}\s+/gm, "")
+      .replace(/[*_~`>|]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  async function findNativeListenButtonForText(targetText) {
     const responses = getResponseElements();
     if (responses.length === 0) return null;
 
-    const cleanSnippet = (targetText || "")
-      .replace(/[#*`>$_\[\]()~-]/g, " ")
-      .replace(/\s+/g, " ")
-      .trim()
-      .slice(0, 48);
+    const cleanPlain = stripMarkdownForSpeech(targetText);
+    if (!cleanPlain) return null;
+    const cleanSnippet = cleanPlain.slice(0, 48).trim();
 
     let matchedResp = null;
-    if (cleanSnippet.length >= 6) {
-      for (let i = responses.length - 1; i >= 0; i--) {
-        const respTxt = (responses[i].textContent || "").replace(/\s+/g, " ");
+    for (let i = responses.length - 1; i >= 0; i--) {
+      const respTxt = (responses[i].textContent || "").replace(/\s+/g, " ").trim();
+      if (cleanSnippet.length >= 4) {
         if (respTxt.includes(cleanSnippet)) {
           matchedResp = responses[i];
           break;
         }
+      } else if (respTxt === cleanPlain) {
+        matchedResp = responses[i];
+        break;
       }
     }
+
+    // Never fall back to responses[responses.length - 1] when no response matches!
     if (!matchedResp) {
-      matchedResp = responses[responses.length - 1];
+      return null;
     }
 
-    // Reveal hover-only action buttons if needed
-    matchedResp.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
-    matchedResp.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+    // Reveal hover-only action buttons and wait 60ms for DOM visibility update
+    try {
+      if (typeof PointerEvent === "function" && typeof matchedResp.dispatchEvent === "function") {
+        matchedResp.dispatchEvent(new PointerEvent("pointerenter", { bubbles: true }));
+      }
+      if (typeof MouseEvent === "function" && typeof matchedResp.dispatchEvent === "function") {
+        matchedResp.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+        matchedResp.dispatchEvent(new MouseEvent("mouseover", { bubbles: true }));
+      }
+    } catch {
+      // ignore
+    }
+    await sleep(60);
 
     const ttsSelectors = [
       "tts-control button",
@@ -4007,7 +4976,7 @@
 
     for (const sel of ttsSelectors) {
       const btn = matchedResp.querySelector(sel);
-      if (btn && btn.offsetParent !== null && isButtonEnabled(btn)) {
+      if (btn && isElementVisible(btn) && isButtonEnabled(btn)) {
         return btn;
       }
     }
@@ -4015,10 +4984,12 @@
     // Icon ligature fallback (volume_up / text_to_speech)
     const actionBtns = Array.from(matchedResp.querySelectorAll("button"));
     for (const btn of actionBtns) {
-      if (btn.offsetParent === null || !isButtonEnabled(btn)) continue;
-      const iconEl = btn.querySelector("mat-icon, .mat-icon, .google-symbols");
-      const iconName = `${iconEl?.getAttribute("data-mat-icon-name") || ""} ${
-        iconEl?.getAttribute("fonticon") || ""
+      if (!isElementVisible(btn) || !isButtonEnabled(btn)) continue;
+      const iconEl = btn.querySelector(
+        "gem-icon, mat-icon, .mat-icon, .google-symbols, .lumi-symbols"
+      );
+      const iconName = `${iconEl?.getAttribute?.("data-mat-icon-name") || ""} ${
+        iconEl?.getAttribute?.("fonticon") || ""
       } ${iconEl?.textContent || ""}`.toLowerCase();
       if (iconName.includes("volume_up") || iconName.includes("text_to_speech")) {
         return btn;
@@ -4028,18 +4999,65 @@
     return null;
   }
 
-  function stripMarkdownForSpeech(md) {
-    return String(md || "")
-      .replace(/```[\s\S]*?```/g, " ")
-      .replace(/\$\$[\s\S]*?\$\$/g, " ")
-      .replace(/\$[^$\n]+\$/g, " ")
-      .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
-      .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-      .replace(/\[\d{1,3}\]/g, "")
-      .replace(/^#{1,6}\s+/gm, "")
-      .replace(/[*_~`>|]/g, " ")
-      .replace(/\s+/g, " ")
-      .trim();
+  function chunkTextForSpeech(cleanText, maxLen = 220) {
+    const text = String(cleanText || "").replace(/\s+/g, " ").trim();
+    if (!text) return [];
+    if (text.length <= maxLen) return [text];
+
+    const rawSentences = text.match(/[^。！？!?；;\n]+(?:[。！？!?；;\n]+|$)/g) || [text];
+    const atomicPieces = [];
+
+    for (const s of rawSentences) {
+      const trimmed = s.trim();
+      if (!trimmed) continue;
+      if (trimmed.length <= maxLen) {
+        atomicPieces.push(trimmed);
+        continue;
+      }
+      const dotParts = trimmed.split(/(?<=\.)\s+/);
+      for (const dp of dotParts) {
+        const dTrim = dp.trim();
+        if (!dTrim) continue;
+        if (dTrim.length <= maxLen) {
+          atomicPieces.push(dTrim);
+          continue;
+        }
+        const clauseParts = dTrim.match(/[^，,、：:\s]+[，,、：:\s]*/g) || [dTrim];
+        let sub = "";
+        for (const cp of clauseParts) {
+          if (cp.length > maxLen) {
+            if (sub.trim()) {
+              atomicPieces.push(sub.trim());
+              sub = "";
+            }
+            for (let i = 0; i < cp.length; i += maxLen) {
+              const slice = cp.slice(i, i + maxLen).trim();
+              if (slice) atomicPieces.push(slice);
+            }
+          } else if ((sub + cp).trim().length <= maxLen) {
+            sub += cp;
+          } else {
+            if (sub.trim()) atomicPieces.push(sub.trim());
+            sub = cp;
+          }
+        }
+        if (sub.trim()) atomicPieces.push(sub.trim());
+      }
+    }
+
+    const chunks = [];
+    let current = "";
+    for (const piece of atomicPieces) {
+      const candidate = current ? `${current} ${piece}` : piece;
+      if (candidate.length <= maxLen) {
+        current = candidate;
+      } else {
+        if (current) chunks.push(current);
+        current = piece.slice(0, maxLen);
+      }
+    }
+    if (current) chunks.push(current);
+    return chunks;
   }
 
   async function speakTextInternal(textOrOpts, stopArg) {
@@ -4052,6 +5070,8 @@
       text = String(textOrOpts || "");
       stop = Boolean(stopArg);
     }
+
+    const mySeq = ++ttsSessionSeq;
 
     // Stop any ongoing speech first
     if (window.speechSynthesis) {
@@ -4089,8 +5109,10 @@
 
     clearTtsMonitor(false);
 
-    // Priority 1: Native Gemini Web Listen / 朗读 button (high-naturalness cloud TTS)
-    const nativeBtn = findNativeListenButtonForText(text);
+    // Priority 1: Native Gemini Web Listen / 朗读 button (only when a web response actually matches!)
+    const nativeBtn = await findNativeListenButtonForText(text);
+    if (mySeq !== ttsSessionSeq) return;
+
     if (nativeBtn) {
       activeNativeTtsButton = nativeBtn;
       triggerRealisticClick(nativeBtn);
@@ -4099,6 +5121,10 @@
       let ticks = 0;
       let sawActiveState = false;
       ttsMonitorTimer = setInterval(() => {
+        if (mySeq !== ttsSessionSeq) {
+          clearTtsMonitor(false);
+          return;
+        }
         ticks += 1;
         const playingNow = isNativeTtsButtonPlaying(activeNativeTtsButton);
         if (playingNow) {
@@ -4106,11 +5132,10 @@
         }
         // Give Gemini up to ~3.2s to synthesize audio and flip button state to playing/stop
         if ((sawActiveState && !playingNow) || (!sawActiveState && ticks >= 9) || ticks > 750) {
-          // If native TTS never entered active state (e.g. unsupported in current view), fall back to Web Speech
           const shouldFallback = !sawActiveState && ticks >= 9;
           clearTtsMonitor(!shouldFallback);
           if (shouldFallback && text.trim()) {
-            speakViaWebSpeechFallback(text);
+            void speakViaWebSpeechFallback(text, mySeq);
           }
         }
       }, 400);
@@ -4118,53 +5143,225 @@
     }
 
     // Priority 2: Web Speech API (`window.speechSynthesis`)
-    speakViaWebSpeechFallback(text);
+    await speakViaWebSpeechFallback(text, mySeq);
   }
 
-  function speakViaWebSpeechFallback(rawText) {
+  async function speakViaWebSpeechFallback(rawText, seqToken) {
+    const mySeq = typeof seqToken === "number" ? seqToken : ttsSessionSeq;
     const clean = stripMarkdownForSpeech(rawText);
     if (!clean || !window.speechSynthesis || typeof SpeechSynthesisUtterance === "undefined") {
+      if (mySeq === ttsSessionSeq) {
+        emitEvent("gemini-tts-state", { speaking: false });
+      }
+      return;
+    }
+
+    // Wait 60ms after speechSynthesis.cancel() so Chromium on Windows never drops the new utterance
+    await sleep(60);
+    if (mySeq !== ttsSessionSeq) return;
+
+    let voices = [];
+    try {
+      voices = window.speechSynthesis.getVoices() || [];
+      if (
+        voices.length === 0 &&
+        typeof window.speechSynthesis.addEventListener === "function"
+      ) {
+        await new Promise((resolve) => {
+          let settled = false;
+          const onVoices = () => {
+            if (settled) return;
+            settled = true;
+            try {
+              window.speechSynthesis.removeEventListener("voiceschanged", onVoices);
+            } catch {
+              // ignore
+            }
+            resolve();
+          };
+          try {
+            window.speechSynthesis.addEventListener("voiceschanged", onVoices, { once: true });
+          } catch {
+            resolve();
+            return;
+          }
+          setTimeout(onVoices, 450);
+        });
+        if (mySeq !== ttsSessionSeq) return;
+        voices = window.speechSynthesis.getVoices() || [];
+      }
+    } catch {
+      voices = [];
+    }
+
+    const chunks = chunkTextForSpeech(clean, 220);
+    if (chunks.length === 0) {
       emitEvent("gemini-tts-state", { speaking: false });
       return;
     }
 
-    const utter = new SpeechSynthesisUtterance(clean);
     const cjkMatches = clean.match(/[\u4e00-\u9fff]/g);
     const isChinese = Boolean(cjkMatches && cjkMatches.length >= Math.min(4, clean.length * 0.12));
-    utter.lang = isChinese ? "zh-CN" : navigator.language || "en-US";
+    const targetLang = isChinese ? "zh-CN" : navigator.language || "en-US";
+    const langPrefix = isChinese ? "zh" : targetLang.slice(0, 2).toLowerCase();
+    const preferredVoice =
+      voices.find(
+        (v) =>
+          v.lang &&
+          v.lang.toLowerCase().startsWith(langPrefix) &&
+          /natural|online|neural|google|xiaoxiao|yunxi/i.test(v.name || "")
+      ) || voices.find((v) => v.lang && v.lang.toLowerCase().startsWith(langPrefix));
 
-    try {
-      const voices = window.speechSynthesis.getVoices() || [];
-      const langPrefix = isChinese ? "zh" : utter.lang.slice(0, 2).toLowerCase();
-      const preferred =
-        voices.find(
-          (v) =>
-            v.lang.toLowerCase().startsWith(langPrefix) &&
-            /natural|online|neural|google|xiaoxiao|yunxi/i.test(v.name)
-        ) || voices.find((v) => v.lang.toLowerCase().startsWith(langPrefix));
-      if (preferred) utter.voice = preferred;
-    } catch {
-      // ignore
-    }
+    let chunkIdx = 0;
+    let finishedAll = false;
 
-    utter.onstart = () => emitEvent("gemini-tts-state", { speaking: true });
-    utter.onend = () => clearTtsMonitor(true);
-    utter.onerror = () => clearTtsMonitor(true);
+    const speakNextChunk = () => {
+      if (mySeq !== ttsSessionSeq || finishedAll) return;
+      if (chunkIdx >= chunks.length) {
+        finishedAll = true;
+        clearTtsMonitor(true);
+        return;
+      }
+      const part = chunks[chunkIdx++];
+      const utter = new SpeechSynthesisUtterance(part);
+      utter.lang = targetLang;
+      if (preferredVoice) utter.voice = preferredVoice;
+      utter.onstart = () => {
+        if (mySeq === ttsSessionSeq) {
+          emitEvent("gemini-tts-state", { speaking: true });
+        }
+      };
+      utter.onend = () => {
+        if (mySeq !== ttsSessionSeq) return;
+        speakNextChunk();
+      };
+      utter.onerror = (ev) => {
+        if (mySeq !== ttsSessionSeq) return;
+        if (ev && (ev.error === "canceled" || ev.error === "interrupted")) {
+          finishedAll = true;
+          clearTtsMonitor(true);
+          return;
+        }
+        speakNextChunk();
+      };
+      try {
+        window.speechSynthesis.speak(utter);
+      } catch {
+        finishedAll = true;
+        clearTtsMonitor(true);
+      }
+    };
 
     emitEvent("gemini-tts-state", { speaking: true });
-    window.speechSynthesis.speak(utter);
+    speakNextChunk();
 
     let idleChecks = 0;
     ttsMonitorTimer = setInterval(() => {
+      if (mySeq !== ttsSessionSeq || finishedAll) {
+        clearTtsMonitor(false);
+        return;
+      }
       if (!window.speechSynthesis.speaking && !window.speechSynthesis.pending) {
         idleChecks += 1;
-        if (idleChecks >= 2) {
+        if (idleChecks >= 3) {
+          finishedAll = true;
           clearTtsMonitor(true);
         }
       } else {
         idleChecks = 0;
       }
     }, 500);
+  }
+
+  function resumePendingNavInternal(rawInput) {
+    let envelope = rawInput;
+    if (typeof envelope === "string") {
+      try {
+        envelope = JSON.parse(envelope);
+      } catch {
+        return Promise.resolve(false);
+      }
+    }
+    if (!envelope || typeof envelope !== "object" || !envelope.kind) {
+      return Promise.resolve(false);
+    }
+
+    const dedupKey = computeNavDedupKey(envelope);
+    if (dedupKey && resumedNavKeys.has(dedupKey)) {
+      return activePendingNavPromise || Promise.resolve(false);
+    }
+    if (dedupKey) {
+      resumedNavKeys.add(dedupKey);
+      if (resumedNavKeys.size > 64) {
+        const oldest = resumedNavKeys.values().next().value;
+        if (oldest) resumedNavKeys.delete(oldest);
+      }
+    }
+    clearSessionStoragePendingNav();
+
+    const job = (async () => {
+      try {
+        const { kind, payload } = envelope;
+        if (kind === "prompt" && payload && typeof payload === "object") {
+          await waitForCondition(() => findComposer(), 4500, 100);
+          await sendPromptInternal({ ...payload, _resumedFromNav: true });
+          return true;
+        }
+
+        if (kind === "thread") {
+          const meta = payload && typeof payload === "object" ? payload : {};
+          await waitForCondition(
+            () => getResponseElements().length > 0 || findComposer(),
+            3200,
+            120
+          );
+          await sleep(250);
+          const messages = await scrapeFullThreadMessages();
+          const resolvedKind = meta.kind || (isNotebookHost ? "notebook" : "chat");
+          const pastChats = resolvedKind === "notebook" ? scrapeNotebookPastChats() : [];
+          emitEvent("gemini-thread-loaded", {
+            kind: resolvedKind,
+            notebookTitle:
+              meta.notebookTitle || (resolvedKind === "notebook" ? meta.title : undefined),
+            title:
+              meta.title ||
+              document.title.replace(/\s*-\s*(Gemini|NotebookLM).*$/i, "").trim() ||
+              "会话",
+            url: location.href,
+            messages,
+            pastChats,
+          });
+          reportStatusInternal(true);
+          return true;
+        }
+
+        if (kind === "auto_sync_nb") {
+          await waitForCondition(
+            () => document.querySelector('project-button, a[href*="/notebook/"]'),
+            3000,
+            140
+          );
+          await syncSidebarInternal();
+          return true;
+        }
+      } catch (err) {
+        console.warn("[GeminiBridge] resumePendingNav error:", err);
+      }
+      return false;
+    })();
+
+    const tracked = activePendingNavPromise
+      ? activePendingNavPromise.then(
+          () => job,
+          () => job
+        )
+      : job;
+    activePendingNavPromise = tracked.finally(() => {
+      if (activePendingNavPromise === tracked) {
+        activePendingNavPromise = null;
+      }
+    });
+    return tracked;
   }
 
   let lastAuthJson = "";
@@ -4175,6 +5372,13 @@
       lastAuthJson = json;
       emitEvent("gemini-auth-state", state);
     }
+  }
+
+  try {
+    window.addEventListener("popstate", () => reportStatusInternal(false));
+    window.addEventListener("hashchange", () => reportStatusInternal(false));
+  } catch {
+    // ignore
   }
 
   window.__GEMINI_COMPANION_BRIDGE__ = {
@@ -4189,31 +5393,48 @@
     openUrl: openUrlInternal,
     openGem: openGemInternal,
     speakText: speakTextInternal,
+    resumePendingNav: resumePendingNavInternal,
     reportStatus: () => reportStatusInternal(true),
   };
 
   setInterval(() => reportStatusInternal(false), 2000);
   setTimeout(async () => {
     reportStatusInternal(true);
+    emitEvent("gemini-bridge-ready", { url: location.href });
 
-    // 1. Resume pending prompt if `sendPrompt` triggered a full-page `sessionWebUrl` navigation
-    const pendingPromptRaw = sessionStorage.getItem("__COMPANION_PENDING_PROMPT__");
-    if (pendingPromptRaw) {
-      sessionStorage.removeItem("__COMPANION_PENDING_PROMPT__");
+    // Give Rust host a brief beat to invoke resumePendingNav(...) upon receiving gemini-bridge-ready
+    await sleep(180);
+
+    // Tiny (< 64KB) same-origin sessionStorage fallback if Rust did not already resume
+    if (!activePendingNavPromise) {
       try {
-        const promptPayload = JSON.parse(pendingPromptRaw);
-        await waitForCondition(() => findComposer(), 4500, 120);
-        sendPromptInternal(promptPayload);
-      } catch (e) {
-        console.warn("[GeminiBridge] Failed resuming pending prompt:", e);
+        const fallbackRaw = sessionStorage.getItem(PENDING_NAV_STORAGE_KEY);
+        if (fallbackRaw) {
+          clearSessionStoragePendingNav();
+          const parsed = JSON.parse(fallbackRaw);
+          if (parsed && (!parsed.createdAt || Date.now() - Number(parsed.createdAt) < 60000)) {
+            await resumePendingNavInternal(parsed);
+          }
+        }
+      } catch {
+        clearSessionStoragePendingNav();
       }
     }
 
-    // 2. Pre-sync sidebar Notebooks, Chats & Gems once ready in background
+    // Wait until any resumed prompt / thread load finishes BEFORE running background sidebar & model sync!
+    if (activePendingNavPromise) {
+      await activePendingNavPromise;
+    }
+    if (activeStreamAbort && !activeStreamAbort.aborted) {
+      await waitForCondition(() => !activeStreamAbort || activeStreamAbort.aborted, 60000, 250);
+    }
+
+    // Background pre-sync sidebar Notebooks, Chats & Gems once idle
     if (isGeminiHost) {
       await syncSidebarInternal();
       for (let attempt = 0; attempt < 5; attempt++) {
         if (hasEmittedModelsOnce) break;
+        if (activeStreamAbort && !activeStreamAbort.aborted) break;
         if (findModelMenuTrigger()) {
           if (!hasEmittedModelsOnce) {
             await discoverModelsInternal();
@@ -4223,45 +5444,5 @@
         await sleep(700);
       }
     }
-
-    // 3. Handle cross-page navigation thread load or notebook hub sync
-    const pendingRaw = sessionStorage.getItem("__COMPANION_PENDING_THREAD__");
-    if (pendingRaw) {
-      sessionStorage.removeItem("__COMPANION_PENDING_THREAD__");
-      try {
-        const meta = JSON.parse(pendingRaw);
-        await waitForCondition(
-          () => getResponseElements().length > 0 || findComposer(),
-          3200,
-          120
-        );
-        await sleep(250);
-        const messages = await scrapeFullThreadMessages();
-        const pastChats = meta.kind === "notebook" ? scrapeNotebookPastChats() : [];
-        emitEvent("gemini-thread-loaded", {
-          kind: meta.kind || (isNotebookHost ? "notebook" : "chat"),
-          notebookTitle: meta.notebookTitle || (meta.kind === "notebook" ? meta.title : undefined),
-          title:
-            meta.title ||
-            document.title.replace(/\s*-\s*(Gemini|NotebookLM).*$/i, "").trim() ||
-            "会话",
-          url: location.href,
-          messages,
-          pastChats,
-        });
-      } catch {
-        // ignore
-      }
-    }
-
-    if (sessionStorage.getItem("__COMPANION_AUTO_SYNC_NB__") === "1") {
-      sessionStorage.removeItem("__COMPANION_AUTO_SYNC_NB__");
-      await waitForCondition(
-        () => document.querySelector('project-button, a[href*="/notebook/"]'),
-        3000,
-        140
-      );
-      await syncSidebarInternal();
-    }
-  }, 800);
+  }, 350);
 })();

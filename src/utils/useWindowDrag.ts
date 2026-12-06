@@ -19,6 +19,9 @@ interface DragUpdateResult {
 export function useWindowDrag({ isExpanded, onClickWithoutDrag }: UseWindowDragOptions) {
   const dragSessionRef = useRef<{
     pointerId: number;
+    startScreenX: number;
+    startScreenY: number;
+    captured: boolean;
     maxDist: number;
     rafPending: boolean;
   } | null>(null);
@@ -58,7 +61,7 @@ export function useWindowDrag({ isExpanded, onClickWithoutDrag }: UseWindowDragO
         const forceDrag = Boolean(target.closest("[data-force-drag]"));
         const interactive = Boolean(
           target.closest(
-            "button, input, textarea, select, a, label, summary, [data-no-drag]"
+            'button, input, textarea, select, a, label, summary, [role="button"], [data-no-drag]'
           )
         );
         if (interactive && !forceDrag) {
@@ -66,14 +69,11 @@ export function useWindowDrag({ isExpanded, onClickWithoutDrag }: UseWindowDragO
         }
       }
 
-      try {
-        e.currentTarget.setPointerCapture(e.pointerId);
-      } catch {
-        // ignore
-      }
-
       dragSessionRef.current = {
         pointerId: e.pointerId,
+        startScreenX: e.screenX,
+        startScreenY: e.screenY,
+        captured: false,
         maxDist: 0,
         rafPending: false,
       };
@@ -86,7 +86,25 @@ export function useWindowDrag({ isExpanded, onClickWithoutDrag }: UseWindowDragO
   const onPointerMove = useCallback(
     (e: React.PointerEvent<HTMLElement>) => {
       const sess = dragSessionRef.current;
-      if (!sess || sess.pointerId !== e.pointerId || sess.rafPending) return;
+      if (!sess || sess.pointerId !== e.pointerId) return;
+
+      if (!sess.captured) {
+        const moveDist = Math.hypot(
+          e.screenX - sess.startScreenX,
+          e.screenY - sess.startScreenY
+        );
+        if (moveDist < 3) {
+          return;
+        }
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // ignore
+        }
+        sess.captured = true;
+      }
+
+      if (sess.rafPending) return;
 
       sess.rafPending = true;
       requestAnimationFrame(async () => {
@@ -119,19 +137,23 @@ export function useWindowDrag({ isExpanded, onClickWithoutDrag }: UseWindowDragO
       if (!sess || sess.pointerId !== e.pointerId) return;
       dragSessionRef.current = null;
 
-      try {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      } catch {
-        // ignore
+      if (sess.captured) {
+        try {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        } catch {
+          // ignore
+        }
       }
 
       let finalDist = sess.maxDist;
-      try {
-        const res = await invoke<DragUpdateResult | number>("update_window_drag");
-        const d = applyDragResult(res);
-        finalDist = Math.max(finalDist, d);
-      } catch {
-        // ignore
+      if (sess.captured) {
+        try {
+          const res = await invoke<DragUpdateResult | number>("update_window_drag");
+          const d = applyDragResult(res);
+          finalDist = Math.max(finalDist, d);
+        } catch {
+          // ignore
+        }
       }
 
       const st = useCompanionStore.getState();

@@ -59,6 +59,19 @@ export async function saveImageWithDialog(imageDataUrl: string): Promise<boolean
   }
 }
 
+function buildDynamicFence(content: string): string {
+  const runs = content.match(/`+/g);
+  let maxBackticks = 2;
+  if (runs) {
+    for (const r of runs) {
+      if (r.length > maxBackticks) {
+        maxBackticks = r.length;
+      }
+    }
+  }
+  return "`".repeat(Math.max(3, maxBackticks + 1));
+}
+
 export function formatSessionAsMarkdown(session: ChatSession): string {
   const lines: string[] = [
     `# ${session.title || "Gemini Companion 会话归档"}`,
@@ -115,12 +128,13 @@ export function formatSessionAsMarkdown(session: ChatSession): string {
       }
       if (msg.canvas && msg.canvas.content) {
         const lang = msg.canvas.language || "";
+        const fence = buildDynamicFence(msg.canvas.content);
         lines.push(
           `#### 📄 Canvas: ${msg.canvas.title || "画布内容"}`,
           ``,
-          `\`\`\`${lang}`,
+          `${fence}${lang}`,
           msg.canvas.content,
-          `\`\`\``,
+          fence,
           ``
         );
       }

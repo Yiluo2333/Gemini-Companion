@@ -1,6 +1,6 @@
 [package]
 name = "gemini-companion"
-version = "0.1.0"
+version = "0.2.0"
 description = "Material You Floating Gemini Desktop Companion"
 authors = ["Yiluo"]
 edition = "2021"
@@ -13,7 +13,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon", "image-png", "dynamic-acl"] }
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-autostart = "2"
 serde = { version = "1", features = ["derive"] }
@@ -52,3 +52,9 @@ windows-sys = { version = "0.59", features = [
   "Win32_UI_WindowsAndMessaging",
   "Win32_UI_Input_KeyboardAndMouse"
 ] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

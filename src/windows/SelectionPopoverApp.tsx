@@ -209,21 +209,25 @@ export const SelectionPopoverApp: React.FC = () => {
     const targetText = await resolveCurrentText();
     if (targetText) {
       try {
-        await navigator.clipboard.writeText(targetText);
+        await invoke("copy_plain_text_to_clipboard", { text: targetText });
       } catch {
-        const ta = document.createElement("textarea");
-        ta.value = targetText;
-        ta.style.position = "fixed";
-        ta.style.opacity = "0";
-        document.body.appendChild(ta);
-        ta.focus();
-        ta.select();
         try {
-          document.execCommand("copy");
+          await navigator.clipboard.writeText(targetText);
         } catch {
-          // ignore fallback error
+          const ta = document.createElement("textarea");
+          ta.value = targetText;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.focus();
+          ta.select();
+          try {
+            document.execCommand("copy");
+          } catch {
+            // ignore fallback error
+          }
+          document.body.removeChild(ta);
         }
-        document.body.removeChild(ta);
       }
       setCopied(true);
     }

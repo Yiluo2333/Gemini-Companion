@@ -80,11 +80,62 @@ mod imp {
     }
 
     fn create_best_ocr_engine() -> Result<OcrEngine, String> {
+        // Prefer an installed CJK-bilingual recognizer (recognizes both CJK and Latin/ASCII)
+        // over Latin-only `en-US` even when Windows UI display language is English.
+        if let Ok(langs) = OcrEngine::AvailableRecognizerLanguages() {
+            if let Ok(count) = langs.Size() {
+                let mut available = Vec::with_capacity(count as usize);
+                for i in 0..count {
+                    if let Ok(lang) = langs.GetAt(i) {
+                        let tag = lang
+                            .LanguageTag()
+                            .map(|s| s.to_string().to_ascii_lowercase())
+                            .unwrap_or_default();
+                        available.push((tag, lang));
+                    }
+                }
+
+                let tier_matchers: &[fn(&str) -> bool] = &[
+                    |t| t.starts_with("zh-hans") || t == "zh-cn" || t == "zh-sg",
+                    |t| t.starts_with("zh-hant") || t.starts_with("zh-") || t == "zh",
+                    |t| t.starts_with("ja"),
+                ];
+                for matcher in tier_matchers {
+                    for (tag, lang) in &available {
+                        if matcher(tag) {
+                            if let Ok(engine) = OcrEngine::TryCreateFromLanguage(lang) {
+                                return Ok(engine);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for tag in [
+            "zh-Hans-CN",
+            "zh-CN",
+            "zh-Hans",
+            "zh-Hant-TW",
+            "zh-TW",
+            "zh-Hant",
+            "ja-JP",
+            "ja",
+        ] {
+            if let Ok(lang) = Language::CreateLanguage(&HSTRING::from(tag)) {
+                if OcrEngine::IsLanguageSupported(&lang).unwrap_or(false) {
+                    if let Ok(engine) = OcrEngine::TryCreateFromLanguage(&lang) {
+                        return Ok(engine);
+                    }
+                }
+            }
+        }
+
         if let Ok(engine) = OcrEngine::TryCreateFromUserProfileLanguages() {
             return Ok(engine);
         }
 
-        for tag in ["zh-Hans-CN", "zh-CN", "zh-Hans", "en-US", "ja-JP"] {
+        for tag in ["en-US", "en-GB"] {
             if let Ok(lang) = Language::CreateLanguage(&HSTRING::from(tag)) {
                 if OcrEngine::IsLanguageSupported(&lang).unwrap_or(false) {
                     if let Ok(engine) = OcrEngine::TryCreateFromLanguage(&lang) {
@@ -118,23 +169,51 @@ mod imp {
 
         let _com = ComApartmentGuard::init_mta();
         let max_dim = OcrEngine::MaxImageDimension().unwrap_or(4096).max(512);
+        let max_side = w.max(h);
 
-        // Upscale tiny crops so small UI labels / formulas recognize cleanly
-        if (w < 140 || h < 52) && w * 2 <= max_dim && h * 2 <= max_dim {
-            dyn_img = dyn_img.resize(w * 2, h * 2, FilterType::Triangle);
-            let dims = dyn_img.dimensions();
-            w = dims.0;
-            h = dims.1;
-        } else if w > max_dim || h > max_dim {
-            dyn_img = dyn_img.resize(max_dim, max_dim, FilterType::Triangle);
-            let dims = dyn_img.dimensions();
-            w = dims.0;
-            h = dims.1;
+        // Proportional upscale via min(2.0, max_dim / w.max(h)) for small/medium crops
+        // (including wide thin strips), or proportional downscale if exceeding max_dim.
+        if max_side > max_dim {
+            let scale = (max_dim as f64) / (max_side as f64);
+            let nw = ((w as f64) * scale).round().clamp(1.0, max_dim as f64) as u32;
+            let nh = ((h as f64) * scale).round().clamp(1.0, max_dim as f64) as u32;
+            dyn_img = dyn_img.resize_exact(nw, nh, FilterType::Triangle);
+            w = nw;
+            h = nh;
+        } else if w < 1200 || h < 360 {
+            let scale = (2.0_f64).min((max_dim as f64) / (max_side as f64));
+            if scale > 1.05 {
+                let nw = ((w as f64) * scale).round().clamp(1.0, max_dim as f64) as u32;
+                let nh = ((h as f64) * scale).round().clamp(1.0, max_dim as f64) as u32;
+                dyn_img = dyn_img.resize_exact(nw, nh, FilterType::Triangle);
+                w = nw;
+                h = nh;
+            }
         }
 
+        // Alpha-composite transparent pixels onto solid white [255, 255, 255] before Bgra8 conversion
         let mut bgra = dyn_img.to_rgba8().into_raw();
         for px in bgra.chunks_exact_mut(4) {
-            px.swap(0, 2);
+            let r = px[0] as u16;
+            let g = px[1] as u16;
+            let b = px[2] as u16;
+            let a = px[3] as u16;
+            if a == 255 {
+                px[0] = b as u8;
+                px[1] = g as u8;
+                px[2] = r as u8;
+            } else if a == 0 {
+                px[0] = 255;
+                px[1] = 255;
+                px[2] = 255;
+                px[3] = 255;
+            } else {
+                let inv_a = 255 - a;
+                px[0] = ((b * a + 255 * inv_a + 127) / 255) as u8;
+                px[1] = ((g * a + 255 * inv_a + 127) / 255) as u8;
+                px[2] = ((r * a + 255 * inv_a + 127) / 255) as u8;
+                px[3] = 255;
+            }
         }
 
         let writer = DataWriter::new().map_err(|e| format!("DataWriter init error: {e}"))?;

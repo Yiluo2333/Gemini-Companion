@@ -96,6 +96,7 @@ export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
   content: string;
+  rawPrompt?: string;
   thinking?: string;
   images?: string[];
   files?: AttachedFileItem[];
@@ -111,6 +112,7 @@ export interface ChatMessage {
 export interface ChatSession {
   id: string;
   title: string;
+  customTitle?: boolean;
   kind?: "chat" | "notebook";
   notebookTitle?: string;
   notebookDomKey?: string;

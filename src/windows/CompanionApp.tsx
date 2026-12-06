@@ -1,4 +1,5 @@
 import React, {
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -9,8 +10,13 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { isEnabled as isAutostartEnabled } from "@tauri-apps/plugin-autostart";
+import { useShallow } from "zustand/react/shallow";
 import { Check, Copy, Download, UploadCloud, X, ZoomIn, ZoomOut } from "lucide-react";
 import {
+  cancelActiveGenerationIfRunning,
+  hasConflictedHotkeySlot,
+  hasMatchingPromptTemplates,
   inferMimeType,
   ingestFilesIntoStore,
   useCompanionStore,
@@ -19,9 +25,6 @@ import { useWindowDrag } from "../utils/useWindowDrag";
 import { isNativeFileDialogOpen, saveImageWithDialog } from "../utils/markdownExport";
 import { FloatingStar } from "../components/FloatingStar";
 import { TwoRowBar } from "../components/TwoRowBar";
-import { ChatDrawer } from "../components/ChatDrawer";
-import { HistoryDrawer } from "../components/HistoryDrawer";
-import { SettingsDrawer } from "../components/SettingsDrawer";
 import { ContextMenu } from "../components/ContextMenu";
 import {
   AttachedFileItem,
@@ -36,6 +39,16 @@ import {
   HotkeyBindReport,
   SelectionActionPayload,
 } from "../types";
+
+const LazyChatDrawer = React.lazy(() =>
+  import("../components/ChatDrawer").then((m) => ({ default: m.ChatDrawer }))
+);
+const LazyHistoryDrawer = React.lazy(() =>
+  import("../components/HistoryDrawer").then((m) => ({ default: m.HistoryDrawer }))
+);
+const LazySettingsDrawer = React.lazy(() =>
+  import("../components/SettingsDrawer").then((m) => ({ default: m.SettingsDrawer }))
+);
 
 interface LayoutResult {
   expandDirection: ExpandDirection;
@@ -54,8 +67,8 @@ interface ClipboardStatus {
 interface StarExpandPrep {
   expandDirection: ExpandDirection;
   expandHorizontal: ExpandHorizontal;
-  hasImage: boolean;
-  hash: string;
+  hasImage?: boolean;
+  hash?: string;
 }
 
 export interface SendPromptOptions {
@@ -64,6 +77,7 @@ export interface SendPromptOptions {
   overrideFiles?: AttachedFileItem[];
   overrideQuote?: string | null;
   displayText?: string;
+  clearComposer?: boolean;
 }
 
 const SELECTION_ACTION_PROMPTS: Record<string, { label: string; prefix: string }> = {
@@ -88,13 +102,6 @@ const SELECTION_ACTION_PROMPTS: Record<string, { label: string; prefix: string }
 
 let initialStartupBootstrapped = false;
 
-function hasConflictedHotkeySlot(report: HotkeyBindReport | null | undefined): boolean {
-  if (!report) return false;
-  return [report.toggle, report.capture, report.selection].some(
-    (slot) => Boolean(slot?.shortcut?.trim()) && slot.status === "conflict"
-  );
-}
-
 export const CompanionApp: React.FC = () => {
   const {
     isExpanded,
@@ -108,17 +115,19 @@ export const CompanionApp: React.FC = () => {
     contextMenuPos,
     setContextMenuOpen,
     expandedComposer,
-    quotedText,
-    attachedImages,
-    attachedFiles,
-    clipboardHintHash,
-    inputText,
+    hasQuotedText,
+    attachedImagesCount,
+    attachedFilesCount,
     lightbox,
     setLightbox,
-    settings,
+    theme,
+    starSize,
+    edgeAutoHide,
+    wideMode,
+    customPanelSize,
+    selectionPopoverEnabled,
     updateSettings,
     hydrateSessionsFromIdb,
-    setClipboardHintHash,
     setAuthState,
     setModelsState,
     setSidebarWorkspace,
@@ -128,7 +137,45 @@ export const CompanionApp: React.FC = () => {
     finishAssistantStream,
     setHotkeyReport,
     setSpeakingState,
-  } = useCompanionStore();
+  } = useCompanionStore(
+    useShallow((s) => ({
+      isExpanded: s.isExpanded,
+      setExpanded: s.setExpanded,
+      expandDirection: s.expandDirection,
+      expandHorizontal: s.expandHorizontal,
+      activeDrawer: s.activeDrawer,
+      modelMenuOpen: s.modelMenuOpen,
+      slashMenuOpen:
+        s.slashMenuOpen &&
+        hasMatchingPromptTemplates(s.inputText, s.settings.promptTemplates),
+      contextMenuOpen: s.contextMenuOpen,
+      contextMenuPos: s.contextMenuPos,
+      setContextMenuOpen: s.setContextMenuOpen,
+      expandedComposer: s.expandedComposer,
+      hasQuotedText: Boolean(s.quotedText),
+      attachedImagesCount: s.attachedImages.length,
+      attachedFilesCount: s.attachedFiles.length,
+      lightbox: s.lightbox,
+      setLightbox: s.setLightbox,
+      theme: s.settings.theme,
+      starSize: s.settings.starSize,
+      edgeAutoHide: s.settings.edgeAutoHide,
+      wideMode: s.settings.wideMode,
+      customPanelSize: s.settings.customPanelSize,
+      selectionPopoverEnabled: s.settings.selectionPopoverEnabled,
+      updateSettings: s.updateSettings,
+      hydrateSessionsFromIdb: s.hydrateSessionsFromIdb,
+      setAuthState: s.setAuthState,
+      setModelsState: s.setModelsState,
+      setSidebarWorkspace: s.setSidebarWorkspace,
+      loadWebThreadIntoSession: s.loadWebThreadIntoSession,
+      setLoginWindowVisible: s.setLoginWindowVisible,
+      updateAssistantStream: s.updateAssistantStream,
+      finishAssistantStream: s.finishAssistantStream,
+      setHotkeyReport: s.setHotkeyReport,
+      setSpeakingState: s.setSpeakingState,
+    }))
+  );
 
   const shellRef = useRef<HTMLDivElement>(null);
   const cardRef = useRef<HTMLDivElement>(null);
@@ -154,6 +201,19 @@ export const CompanionApp: React.FC = () => {
 
   const panelDragHandlers = useWindowDrag({ isExpanded: true });
 
+  const recordAckedRequestId = useCallback((reqId: string) => {
+    const set = ackedRequestIdsRef.current;
+    set.add(reqId);
+    while (set.size > 100) {
+      const oldest = set.values().next().value;
+      if (oldest !== undefined) {
+        set.delete(oldest);
+      } else {
+        break;
+      }
+    }
+  }, []);
+
   const clearAckWatchdogs = useCallback(() => {
     if (ackWatchdogTimerRef.current) {
       clearTimeout(ackWatchdogTimerRef.current);
@@ -175,20 +235,29 @@ export const CompanionApp: React.FC = () => {
     const applyTheme = () => {
       const mq = window.matchMedia("(prefers-color-scheme: dark)");
       const resolved =
-        settings.theme === "system" ? (mq.matches ? "dark" : "light") : settings.theme;
+        theme === "system" ? (mq.matches ? "dark" : "light") : theme;
       document.documentElement.setAttribute("data-theme", resolved);
     };
     applyTheme();
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
     mq.addEventListener("change", applyTheme);
     return () => mq.removeEventListener("change", applyTheme);
-  }, [settings.theme]);
+  }, [theme]);
 
   useEffect(() => {
     if (initialStartupBootstrapped) return;
     initialStartupBootstrapped = true;
 
     void hydrateSessionsFromIdb();
+
+    isAutostartEnabled()
+      .then((enabled) => {
+        const cur = useCompanionStore.getState().settings.autoStart;
+        if (Boolean(enabled) !== cur) {
+          useCompanionStore.getState().updateSettings({ autoStart: Boolean(enabled) });
+        }
+      })
+      .catch(() => {});
 
     const bindLatestHotkeys = async (): Promise<HotkeyBindReport | null> => {
       const latestSettings = useCompanionStore.getState().settings;
@@ -224,7 +293,7 @@ export const CompanionApp: React.FC = () => {
     });
 
     invoke("set_selection_popover_enabled", {
-      enabled: settings.selectionPopoverEnabled,
+      enabled: selectionPopoverEnabled,
     }).catch(() => {});
 
     invoke("gemini_probe_status").catch(() => {});
@@ -315,6 +384,10 @@ export const CompanionApp: React.FC = () => {
     const hasDrawer = st.activeDrawer !== "none";
     const drawerDims = getResolvedDrawerDimensions();
     const barHeightLogical = getMeasuredBarHeight();
+    const effectiveSlashOpen =
+      st.slashMenuOpen &&
+      hasMatchingPromptTemplates(st.inputText, st.settings.promptTemplates);
+
     let targetWidth = hasDrawer
       ? drawerDims.width
       : st.settings.customPanelSize?.width || (st.settings.wideMode ? 480 : 356);
@@ -332,7 +405,7 @@ export const CompanionApp: React.FC = () => {
     if (st.modelMenuOpen) {
       targetHeight = Math.max(targetHeight, 300);
     }
-    if (st.slashMenuOpen) {
+    if (effectiveSlashOpen) {
       targetHeight = Math.max(targetHeight, 268);
     }
     if (st.contextMenuOpen) {
@@ -403,33 +476,17 @@ export const CompanionApp: React.FC = () => {
     slashMenuOpen,
     contextMenuOpen,
     expandedComposer,
-    quotedText,
+    hasQuotedText,
     lightbox,
-    attachedImages.length,
-    attachedFiles.length,
-    clipboardHintHash,
-    inputText,
-    settings.starSize,
-    settings.edgeAutoHide,
-    settings.wideMode,
-    settings.customPanelSize,
+    attachedImagesCount,
+    attachedFilesCount,
+    starSize,
+    edgeAutoHide,
+    wideMode,
+    customPanelSize,
     liveResizeSize,
     syncWindowBoundsNow,
   ]);
-
-  const checkClipboardOnExpand = useCallback(async () => {
-    try {
-      const status = await invoke<ClipboardStatus>("check_clipboard_image");
-      const currentDismissed = useCompanionStore.getState().dismissedClipboardHash;
-      if (status.hasImage && status.hash && status.hash !== currentDismissed) {
-        setClipboardHintHash(status.hash);
-      } else {
-        setClipboardHintHash(null);
-      }
-    } catch {
-      // ignore
-    }
-  }, [setClipboardHintHash]);
 
   const handleExpand = useCallback(async () => {
     const st = useCompanionStore.getState();
@@ -442,22 +499,12 @@ export const CompanionApp: React.FC = () => {
         preferredDrawerHeightLogical: drawerDims.height,
       });
       st.setLayoutInfo(prep.expandDirection, prep.expandHorizontal, st.dockedSide);
-      if (prep.hasImage && prep.hash && prep.hash !== st.dismissedClipboardHash) {
-        st.setClipboardHintHash(prep.hash);
-      } else {
-        st.setClipboardHintHash(null);
-      }
     } catch {
-      checkClipboardOnExpand();
+      // ignore
     }
     setExpanded(true);
     invoke("gemini_probe_status").catch(() => {});
-  }, [
-    setExpanded,
-    checkClipboardOnExpand,
-    getMeasuredBarHeight,
-    getResolvedDrawerDimensions,
-  ]);
+  }, [setExpanded, getMeasuredBarHeight, getResolvedDrawerDimensions]);
 
   const handleCollapse = useCallback(() => {
     setExpanded(false);
@@ -508,6 +555,8 @@ export const CompanionApp: React.FC = () => {
 
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "n") {
         e.preventDefault();
+        clearAckWatchdogs();
+        cancelActiveGenerationIfRunning();
         const st = useCompanionStore.getState();
         st.createNewSession();
         invoke("gemini_new_chat").catch(() => {});
@@ -560,7 +609,7 @@ export const CompanionApp: React.FC = () => {
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isExpanded]);
+  }, [isExpanded, clearAckWatchdogs]);
 
   const handleSendToGemini = useCallback(
     async (
@@ -569,16 +618,34 @@ export const CompanionApp: React.FC = () => {
     ) => {
       const opts: SendPromptOptions =
         typeof overrideTextOrOpts === "string"
-          ? { overrideText: overrideTextOrOpts, overrideImages: overrideImagesArg }
+          ? {
+              overrideText: overrideTextOrOpts,
+              overrideImages: overrideImagesArg,
+              clearComposer: false,
+            }
           : overrideTextOrOpts || {};
 
-      const st = useCompanionStore.getState();
+      const hasAnyOverride =
+        opts.overrideText !== undefined ||
+        opts.overrideImages !== undefined ||
+        opts.overrideFiles !== undefined ||
+        opts.overrideQuote !== undefined;
+      const shouldClearComposer = opts.clearComposer ?? !hasAnyOverride;
+
+      let st = useCompanionStore.getState();
       const rawText = (opts.overrideText ?? st.inputText).trim();
       const imgs = opts.overrideImages ?? st.attachedImages;
-      const files = opts.overrideFiles ?? st.attachedFiles;
+      const rawFiles = opts.overrideFiles ?? st.attachedFiles;
+      const validFiles = rawFiles.filter((f) => Boolean(f.dataUrl));
       const quote = opts.overrideQuote !== undefined ? opts.overrideQuote : st.quotedText;
 
-      if (!rawText && imgs.length === 0 && files.length === 0 && !quote) return;
+      if (!rawText && imgs.length === 0 && validFiles.length === 0 && !quote) return;
+
+      if (st.isGenerating || st.activeRequestId) {
+        clearAckWatchdogs();
+        cancelActiveGenerationIfRunning();
+        st = useCompanionStore.getState();
+      }
 
       const currentSess = st.sessions.find((x) => x.id === st.currentSessionId);
       const sessionWebUrl = currentSess?.webUrl || undefined;
@@ -599,24 +666,27 @@ export const CompanionApp: React.FC = () => {
         parts.push(rawText);
       } else if (imgs.length > 0) {
         parts.push("请解析图片中的内容并给出解答。");
-      } else if (files.length > 0) {
+      } else if (validFiles.length > 0) {
         parts.push("请阅读并分析所附文件的内容，提炼核心要点。");
       }
 
       const composedPrompt = parts.join("\n\n");
       const requestId = `req_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const visibleContent = opts.displayText ?? rawText;
 
       st.startUserTurn(
         {
           id: `usr_${requestId}`,
           role: "user",
-          content: opts.displayText ?? rawText,
+          content: visibleContent,
+          rawPrompt: rawText || undefined,
           quotedText: quote || undefined,
           images: imgs.length > 0 ? [...imgs] : undefined,
-          files: files.length > 0 ? [...files] : undefined,
+          files: validFiles.length > 0 ? [...validFiles] : undefined,
           createdAt: Date.now(),
         },
-        requestId
+        requestId,
+        { clearComposer: shouldClearComposer }
       );
 
       invoke("set_gemini_generating_state", { generating: true }).catch(() => {});
@@ -662,7 +732,7 @@ export const CompanionApp: React.FC = () => {
             requestId,
             text: composedPrompt,
             images: imgs,
-            files: files.map((f) => ({
+            files: validFiles.map((f) => ({
               name: f.name,
               mimeType: f.mimeType,
               dataUrl: f.dataUrl,
@@ -673,7 +743,9 @@ export const CompanionApp: React.FC = () => {
         });
       } catch (err) {
         clearAckWatchdogs();
-        st.finishAssistantStream(requestId, { errorMsg: String(err) });
+        useCompanionStore
+          .getState()
+          .finishAssistantStream(requestId, { errorMsg: String(err) });
         invoke("set_gemini_generating_state", { generating: false }).catch(() => {});
       }
     },
@@ -688,9 +760,11 @@ export const CompanionApp: React.FC = () => {
       if (!payload) return;
       await handleSendToGemini({
         overrideText: payload.text,
+        displayText: payload.displayText,
         overrideImages: payload.images,
         overrideFiles: payload.files,
         overrideQuote: payload.quotedText,
+        clearComposer: false,
       });
     },
     [handleSendToGemini]
@@ -698,25 +772,40 @@ export const CompanionApp: React.FC = () => {
 
   const handleQuickPasteAsk = useCallback(async () => {
     const st = useCompanionStore.getState();
-    st.setExpanded(true);
+    if (!st.isExpanded) {
+      await handleExpand();
+    } else {
+      st.setExpanded(true);
+    }
     try {
       const imgStatus = await invoke<ClipboardStatus>("check_clipboard_image");
       if (imgStatus.hasImage) {
         const dataUrl = await invoke<string>("get_clipboard_image_data_url");
         if (dataUrl) {
-          st.dismissClipboardHint(imgStatus.hash);
-          await handleSendToGemini("", [dataUrl]);
+          await handleSendToGemini({
+            overrideText: "",
+            overrideImages: [dataUrl],
+            overrideFiles: [],
+            overrideQuote: null,
+            clearComposer: false,
+          });
           return;
         }
       }
       const txt = await invoke<string | null>("get_clipboard_text");
       if (txt && txt.trim()) {
-        await handleSendToGemini(txt.trim(), []);
+        await handleSendToGemini({
+          overrideText: txt.trim(),
+          overrideImages: [],
+          overrideFiles: [],
+          overrideQuote: null,
+          clearComposer: false,
+        });
       }
     } catch {
       // ignore
     }
-  }, [handleSendToGemini]);
+  }, [handleExpand, handleSendToGemini]);
 
   const handleStartScreenshot = useCallback(() => {
     invoke("start_screenshot", { quickSend: false }).catch((err) => {
@@ -929,16 +1018,27 @@ export const CompanionApp: React.FC = () => {
     const unlisteners: Array<Promise<() => void>> = [];
 
     unlisteners.push(
-      listen("hotkey-toggle-companion", () => {
-        const st = useCompanionStore.getState();
-        if (st.isExpanded) {
-          st.setExpanded(false);
-        } else {
-          st.setExpanded(true);
-          st.bumpFocusTick();
-          checkClipboardOnExpand();
+      listen<{ wasHidden?: boolean } | undefined>(
+        "hotkey-toggle-companion",
+        ({ payload }) => {
+          const st = useCompanionStore.getState();
+          if (payload?.wasHidden) {
+            suppressBlurCollapseUntilRef.current = Date.now() + 1500;
+            if (!st.isExpanded) {
+              void handleExpand();
+            } else {
+              st.bumpFocusTick();
+              invoke("gemini_probe_status").catch(() => {});
+            }
+            return;
+          }
+          if (st.isExpanded) {
+            st.setExpanded(false);
+          } else {
+            void handleExpand();
+          }
         }
-      })
+      )
     );
 
     unlisteners.push(
@@ -946,20 +1046,18 @@ export const CompanionApp: React.FC = () => {
         "screenshot-captured",
         ({ payload }) => {
           const st = useCompanionStore.getState();
+          suppressBlurCollapseUntilRef.current = Date.now() + 2500;
           st.setExpanded(true);
           if (payload.action === "send") {
-            const combined = payload.imageDataUrl
-              ? [...st.attachedImages, payload.imageDataUrl]
-              : [...st.attachedImages];
-            void handleSendToGemini(payload.promptText || st.inputText, combined);
-          } else if (payload.action === "ocr") {
-            if (payload.imageDataUrl) {
-              st.addAttachedImage(payload.imageDataUrl);
-            }
-            if (payload.promptText && payload.promptText.trim()) {
-              st.setInputText(payload.promptText.trim(), "selection");
-            }
-            st.bumpFocusTick();
+            const isolatedImgs = payload.imageDataUrl ? [payload.imageDataUrl] : [];
+            const isolatedPrompt = (payload.promptText || "").trim();
+            void handleSendToGemini({
+              overrideText: isolatedPrompt,
+              overrideImages: isolatedImgs,
+              overrideFiles: [],
+              overrideQuote: null,
+              clearComposer: false,
+            });
           } else {
             if (payload.imageDataUrl) {
               st.addAttachedImage(payload.imageDataUrl);
@@ -1008,6 +1106,7 @@ export const CompanionApp: React.FC = () => {
             overrideFiles: [],
             overrideQuote: null,
             displayText: `${preset.label}：\n${rawSelected}`,
+            clearComposer: false,
           });
         } else {
           st.setInputText(rawSelected, "selection");
@@ -1076,13 +1175,16 @@ export const CompanionApp: React.FC = () => {
 
     unlisteners.push(
       listen<GeminiStreamEvent>("gemini-stream-event", ({ payload }) => {
+        const cur = useCompanionStore.getState();
+        if (!payload?.requestId || payload.requestId !== cur.activeRequestId) {
+          return;
+        }
+
         if (payload.type === "started") {
-          ackedRequestIdsRef.current.add(payload.requestId);
+          recordAckedRequestId(payload.requestId);
           clearAckWatchdogs();
           if (payload.sessionWebUrl) {
-            useCompanionStore
-              .getState()
-              .updateCurrentSessionWebUrl(payload.sessionWebUrl);
+            cur.updateCurrentSessionWebUrl(payload.sessionWebUrl);
           }
           if (payload.currentModel) {
             updateAssistantStream(payload.requestId, { model: payload.currentModel });
@@ -1091,7 +1193,7 @@ export const CompanionApp: React.FC = () => {
         }
 
         if (payload.type === "auth-required") {
-          ackedRequestIdsRef.current.add(payload.requestId);
+          recordAckedRequestId(payload.requestId);
           clearAckWatchdogs();
           finishAssistantStream(payload.requestId, {
             errorMsg: payload.message || "请先登录 Gemini 网页端账号。",
@@ -1102,7 +1204,7 @@ export const CompanionApp: React.FC = () => {
         }
 
         if (payload.type === "delta") {
-          ackedRequestIdsRef.current.add(payload.requestId);
+          recordAckedRequestId(payload.requestId);
           clearAckWatchdogs();
           updateAssistantStream(payload.requestId, {
             markdown: payload.markdown || "",
@@ -1114,7 +1216,7 @@ export const CompanionApp: React.FC = () => {
             canvas: payload.canvas,
           });
         } else if (payload.type === "done") {
-          ackedRequestIdsRef.current.add(payload.requestId);
+          recordAckedRequestId(payload.requestId);
           clearAckWatchdogs();
           finishAssistantStream(payload.requestId, {
             markdown: payload.markdown,
@@ -1127,7 +1229,7 @@ export const CompanionApp: React.FC = () => {
           });
           invoke("set_gemini_generating_state", { generating: false }).catch(() => {});
         } else if (payload.type === "error") {
-          ackedRequestIdsRef.current.add(payload.requestId);
+          recordAckedRequestId(payload.requestId);
           clearAckWatchdogs();
           finishAssistantStream(payload.requestId, {
             errorMsg: payload.message || "生成回复时遇到异常",
@@ -1147,11 +1249,12 @@ export const CompanionApp: React.FC = () => {
       unlisteners.forEach((p) => p.then((un) => un()));
     };
   }, [
-    checkClipboardOnExpand,
     clearAckWatchdogs,
     finishAssistantStream,
+    handleExpand,
     handleSendToGemini,
     loadWebThreadIntoSession,
+    recordAckedRequestId,
     setAuthState,
     setLoginWindowVisible,
     setModelsState,
@@ -1219,7 +1322,7 @@ export const CompanionApp: React.FC = () => {
   const drawerDims = getResolvedDrawerDimensions();
   const baseWidth = hasDrawer
     ? drawerDims.width
-    : settings.customPanelSize?.width || (settings.wideMode ? 480 : 356);
+    : customPanelSize?.width || (wideMode ? 480 : 356);
   const expandedShellWidth = lightbox
     ? Math.max(baseWidth, 460)
     : contextMenuOpen
@@ -1278,11 +1381,18 @@ export const CompanionApp: React.FC = () => {
           barRef={barRef}
         />
 
-        {activeDrawer === "chat" && (
-          <ChatDrawer onSend={handleSendToGemini} onRegenerate={handleRegenerate} />
+        {hasDrawer && (
+          <Suspense fallback={null}>
+            {activeDrawer === "chat" && (
+              <LazyChatDrawer
+                onSend={handleSendToGemini}
+                onRegenerate={handleRegenerate}
+              />
+            )}
+            {activeDrawer === "history" && <LazyHistoryDrawer />}
+            {activeDrawer === "settings" && <LazySettingsDrawer />}
+          </Suspense>
         )}
-        {activeDrawer === "history" && <HistoryDrawer />}
-        {activeDrawer === "settings" && <SettingsDrawer />}
 
         {hasDrawer && (
           <>
@@ -1347,7 +1457,9 @@ export const CompanionApp: React.FC = () => {
           onWheel={(e) => {
             e.stopPropagation();
             const delta = e.deltaY < 0 ? 0.18 : -0.18;
-            setLightboxZoom((z) => Math.max(0.5, Math.min(3.2, Number((z + delta).toFixed(2)))));
+            setLightboxZoom((z) =>
+              Math.max(0.5, Math.min(3.2, Number((z + delta).toFixed(2))))
+            );
           }}
         >
           <div className="lightbox-toolbar" onClick={(e) => e.stopPropagation()}>
@@ -1357,16 +1469,22 @@ export const CompanionApp: React.FC = () => {
                 type="button"
                 className="lightbox-btn"
                 title="缩小"
-                onClick={() => setLightboxZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))}
+                onClick={() =>
+                  setLightboxZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))))
+                }
               >
                 <ZoomOut size={13} />
               </button>
-              <span className="lightbox-zoom-label">{Math.round(lightboxZoom * 100)}%</span>
+              <span className="lightbox-zoom-label">
+                {Math.round(lightboxZoom * 100)}%
+              </span>
               <button
                 type="button"
                 className="lightbox-btn"
                 title="放大"
-                onClick={() => setLightboxZoom((z) => Math.min(3.2, Number((z + 0.25).toFixed(2))))}
+                onClick={() =>
+                  setLightboxZoom((z) => Math.min(3.2, Number((z + 0.25).toFixed(2))))
+                }
               >
                 <ZoomIn size={13} />
               </button>

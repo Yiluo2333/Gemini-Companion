@@ -3,25 +3,10 @@
    Supports Material You light/dark via [data-theme] and prefers-color-scheme
    ========================================================================== */
 
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    --ov-bg-surface: #1e1f20;
-    --ov-surface-container: #282a2c;
-    --ov-surface-hover: #383b3e;
-    --ov-primary: #a8c7fa;
-    --ov-on-primary: #062e6f;
-    --ov-primary-container: #0842a0;
-    --ov-on-primary-container: #d3e3fd;
-    --ov-text-primary: #e3e3e3;
-    --ov-text-secondary: #c4c7c5;
-    --ov-text-muted: #8e918f;
-    --ov-outline: rgba(255, 255, 255, 0.14);
-    --ov-shadow: 0 6px 20px rgba(0, 0, 0, 0.5), 0 1px 4px rgba(0, 0, 0, 0.35);
-  }
-}
-
 :root,
 [data-theme="light"] {
+  color-scheme: light;
+  accent-color: var(--md-primary, #0b57d0);
   --ov-bg-surface: rgba(255, 255, 255, 0.96);
   --ov-surface-container: #f0f4f9;
   --ov-surface-hover: #e1e8f2;
@@ -34,9 +19,32 @@
   --ov-text-muted: #747775;
   --ov-outline: rgba(15, 23, 42, 0.11);
   --ov-shadow: 0 4px 16px rgba(15, 23, 42, 0.16), 0 1px 3px rgba(15, 23, 42, 0.08);
+  --ov-pill-shadow: 0 2px 6px rgba(15, 23, 42, 0.16), 0 1px 2px rgba(15, 23, 42, 0.08);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    accent-color: var(--md-primary, #a8c7fa);
+    --ov-bg-surface: rgba(30, 31, 32, 0.96);
+    --ov-surface-container: #282a2c;
+    --ov-surface-hover: #383b3e;
+    --ov-primary: #a8c7fa;
+    --ov-on-primary: #062e6f;
+    --ov-primary-container: #0842a0;
+    --ov-on-primary-container: #d3e3fd;
+    --ov-text-primary: #e3e3e3;
+    --ov-text-secondary: #c4c7c5;
+    --ov-text-muted: #8e918f;
+    --ov-outline: rgba(255, 255, 255, 0.14);
+    --ov-shadow: 0 6px 20px rgba(0, 0, 0, 0.5), 0 1px 4px rgba(0, 0, 0, 0.35);
+    --ov-pill-shadow: 0 2px 6px rgba(0, 0, 0, 0.44), 0 1px 2px rgba(0, 0, 0, 0.28);
+  }
 }
 
 [data-theme="dark"] {
+  color-scheme: dark;
+  accent-color: var(--md-primary, #a8c7fa);
   --ov-bg-surface: rgba(30, 31, 32, 0.96);
   --ov-surface-container: #282a2c;
   --ov-surface-hover: #383b3e;
@@ -49,6 +57,7 @@
   --ov-text-muted: #8e918f;
   --ov-outline: rgba(255, 255, 255, 0.14);
   --ov-shadow: 0 6px 20px rgba(0, 0, 0, 0.52), 0 1px 4px rgba(0, 0, 0, 0.35);
+  --ov-pill-shadow: 0 2px 6px rgba(0, 0, 0, 0.44), 0 1px 2px rgba(0, 0, 0, 0.28);
 }
 
 /* ---- 1. Pro Capture Suite Extensions ---- */
@@ -71,15 +80,16 @@
 .capture-toolbar-pro {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 4px;
+  max-width: calc(100vw - 24px);
   padding: 5px 8px;
-  border-radius: 999px;
+  border-radius: 20px;
   background: rgba(26, 28, 30, 0.94);
   backdrop-filter: blur(12px);
   color: #e3e3e3;
   box-shadow: 0 8px 26px rgba(0, 0, 0, 0.48), 0 1px 3px rgba(0, 0, 0, 0.32);
   border: 1px solid rgba(255, 255, 255, 0.14);
-  white-space: nowrap;
 }
 
 .capture-style-subbar {
@@ -357,7 +367,7 @@
   border-radius: 999px;
   background: var(--ov-bg-surface);
   border: 1px solid var(--ov-outline);
-  box-shadow: var(--ov-shadow);
+  box-shadow: var(--ov-pill-shadow);
   backdrop-filter: blur(14px);
   overflow: hidden;
 }
@@ -421,7 +431,7 @@
   height: 100%;
   overflow: hidden;
   border-radius: 8px;
-  background: #141517;
+  background: transparent;
   border: 1.5px solid rgba(75, 144, 255, 0.55);
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12);
   cursor: grab;
@@ -435,7 +445,8 @@
 .pin-image {
   width: 100%;
   height: 100%;
-  object-fit: fill;
+  object-fit: contain;
+  background: rgba(20, 22, 26, 0.82);
   display: block;
   pointer-events: none;
   user-select: none;
@@ -445,6 +456,7 @@
 .pin-empty {
   width: 100%;
   height: 100%;
+  background: rgba(20, 22, 26, 0.82);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -480,6 +492,22 @@
   opacity: 1;
   pointer-events: auto;
   transform: translateY(0);
+}
+
+.pin-hud.compact {
+  top: 4px;
+  right: 4px;
+  max-width: calc(100% - 8px);
+  flex-wrap: nowrap;
+  gap: 1.5px;
+  padding: 2px 3px;
+}
+
+.pin-hud.compact .pin-hud-btn {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  justify-content: center;
 }
 
 .pin-hud-btn {
@@ -540,4 +568,17 @@
   font-size: 10.5px;
   font-weight: 600;
   pointer-events: none;
+}
+
+.cap-tool-btn:focus-visible,
+.cap-pill-btn:focus-visible,
+.cap-action-btn:focus-visible,
+.cap-stroke-btn:focus-visible,
+.cap-color-dot:focus-visible,
+.capture-ocr-btn:focus-visible,
+.capture-ocr-close:focus-visible,
+.sel-action-btn:focus-visible,
+.pin-hud-btn:focus-visible {
+  outline: 2px solid var(--ov-primary);
+  outline-offset: 1.5px;
 }

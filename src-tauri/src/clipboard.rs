@@ -4,8 +4,10 @@ use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ColorType, DynamicImage, ImageEncoder};
 use serde::Serialize;
 use std::borrow::Cow;
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::Manager;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -453,6 +455,23 @@ pub fn save_text_file_dialog(
     Err("Save dialog is only implemented on Windows".into())
 }
 
+pub fn copy_plain_text_to_clipboard_internal(text: &str) -> Result<(), String> {
+    let mut last_err = String::from("Clipboard unavailable");
+    for attempt in 0..8 {
+        match Clipboard::new() {
+            Ok(mut cb) => match cb.set_text(text.to_owned()) {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = format!("Clipboard set_text error: {e}"),
+            },
+            Err(e) => last_err = format!("Clipboard open error: {e}"),
+        }
+        if attempt + 1 < 8 {
+            std::thread::sleep(Duration::from_millis(12));
+        }
+    }
+    Err(last_err)
+}
+
 pub fn read_clipboard_text() -> Option<String> {
     for attempt in 0..8 {
         if let Ok(mut cb) = Clipboard::new() {
@@ -481,7 +500,7 @@ pub fn read_clipboard_text() -> Option<String> {
 mod win_clip_guard {
     use std::ptr::copy_nonoverlapping;
     use windows::core::w;
-    use windows::Win32::Foundation::{HANDLE, HGLOBAL, HWND};
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard,
         RegisterClipboardFormatW, SetClipboardData,
@@ -491,6 +510,7 @@ mod win_clip_guard {
     };
 
     const MAX_FORMAT_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_TOTAL_SNAPSHOT_BYTES: usize = 64 * 1024 * 1024;
 
     fn is_hglobal_safe_format(fmt: u32) -> bool {
         // Standard HGLOBAL-backed formats:
@@ -517,6 +537,7 @@ mod win_clip_guard {
         }
 
         let mut items: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut total_bytes: usize = 0;
         unsafe {
             let ignore_f1 = RegisterClipboardFormatW(w!(
                 "ExcludeClipboardContentFromMonitorProcessing"
@@ -535,12 +556,16 @@ mod win_clip_guard {
                         let hmem = HGLOBAL(handle.0);
                         if !hmem.0.is_null() {
                             let size = GlobalSize(hmem);
-                            if size > 0 && size <= MAX_FORMAT_BYTES {
+                            if size > 0
+                                && size <= MAX_FORMAT_BYTES
+                                && total_bytes.saturating_add(size) <= MAX_TOTAL_SNAPSHOT_BYTES
+                            {
                                 let ptr = GlobalLock(hmem);
                                 if !ptr.is_null() {
                                     let mut buf = vec![0u8; size];
                                     copy_nonoverlapping(ptr as *const u8, buf.as_mut_ptr(), size);
                                     let _ = GlobalUnlock(hmem);
+                                    total_bytes = total_bytes.saturating_add(size);
                                     items.push((fmt, buf));
                                 }
                             }
@@ -563,7 +588,11 @@ mod win_clip_guard {
             if !dst.is_null() {
                 copy_nonoverlapping(data.as_ptr(), dst as *mut u8, data.len());
                 let _ = GlobalUnlock(hmem);
-                let _ = SetClipboardData(fmt, Some(HANDLE(hmem.0)));
+                if SetClipboardData(fmt, Some(HANDLE(hmem.0))).is_err() {
+                    let _ = GlobalFree(Some(hmem));
+                }
+            } else {
+                let _ = GlobalFree(Some(hmem));
             }
         }
     }
@@ -713,7 +742,19 @@ fn simulate_ctrl_c() {
 /// 2) Skips `Ctrl+C` fallback on terminal/console windows to prevent accidental `SIGINT`;
 /// 3) Uses `GetClipboardSequenceNumber` + full multi-format HGLOBAL snapshot/restore
 ///    with Win+V history suppression so images, files (`CF_HDROP`), and rich text are never lost.
-pub fn grab_selected_screen_text() -> Option<String> {
+pub fn grab_selected_screen_text(app: &tauri::AppHandle) -> Option<String> {
+    let Some(state) = app.try_state::<crate::windows::AppState>() else {
+        return None;
+    };
+    if state
+        .selection_grab_in_flight
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return None;
+    }
+    let _in_flight_guard = crate::windows::AtomicFlagResetGuard(&state.selection_grab_in_flight);
+
     if let Some(uia_text) = crate::uia::grab_selected_text_via_uia() {
         return Some(uia_text);
     }

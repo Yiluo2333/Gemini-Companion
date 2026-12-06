@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { useShallow } from "zustand/react/shallow";
 import {
   ArrowLeft,
   BookOpen,
@@ -15,7 +16,10 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { useCompanionStore } from "../store/useCompanionStore";
+import {
+  cancelActiveGenerationIfRunning,
+  useCompanionStore,
+} from "../store/useCompanionStore";
 import { ChatSession, GeminiGemItem, WebWorkspaceItem } from "../types";
 import { exportSessionToMarkdown } from "../utils/markdownExport";
 
@@ -39,7 +43,26 @@ export const HistoryDrawer: React.FC = () => {
     renameSession,
     togglePinSession,
     setActiveDrawer,
-  } = useCompanionStore();
+  } = useCompanionStore(
+    useShallow((s) => ({
+      webChats: s.webChats,
+      webNotebooks: s.webNotebooks,
+      webGems: s.webGems,
+      activeGemTitle: s.activeGemTitle,
+      setActiveGemTitle: s.setActiveGemTitle,
+      onNotebookHost: s.onNotebookHost,
+      isLoadingWorkspace: s.isLoadingWorkspace,
+      setLoadingWorkspace: s.setLoadingWorkspace,
+      sessions: s.sessions,
+      currentSessionId: s.currentSessionId,
+      createNewSession: s.createNewSession,
+      switchSession: s.switchSession,
+      deleteSession: s.deleteSession,
+      renameSession: s.renameSession,
+      togglePinSession: s.togglePinSession,
+      setActiveDrawer: s.setActiveDrawer,
+    }))
+  );
 
   const [tab, setTab] = useState<TabType>(
     onNotebookHost ? "notebooks" : "web_chats"
@@ -52,11 +75,20 @@ export const HistoryDrawer: React.FC = () => {
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  // Universal 5s timeout guard so `isLoadingWorkspace` never sticks indefinitely
+  useEffect(() => {
+    if (!isLoadingWorkspace) return;
+    const guardTimer = setTimeout(() => {
+      setLoadingWorkspace(false);
+    }, 5000);
+    return () => clearTimeout(guardTimer);
+  }, [isLoadingWorkspace, setLoadingWorkspace]);
+
   const handleSyncFromWeb = () => {
     setLoadingWorkspace(true);
     invoke("gemini_sync_sidebar").catch(() => setLoadingWorkspace(false));
     if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
-    syncTimerRef.current = setTimeout(() => setLoadingWorkspace(false), 3200);
+    syncTimerRef.current = setTimeout(() => setLoadingWorkspace(false), 5000);
   };
 
   useEffect(() => {
@@ -104,17 +136,27 @@ export const HistoryDrawer: React.FC = () => {
     );
   }, [webNotebooks, normalizedQuery]);
 
+  const archivableSessions = useMemo(() => {
+    const nonEmpty = sessions.filter(
+      (s) => s.messages.length > 0 || s.pinned || Boolean(s.webUrl)
+    );
+    return nonEmpty.length > 0 ? nonEmpty : sessions;
+  }, [sessions]);
+
   const filteredLocalSessions = useMemo(() => {
-    if (!normalizedQuery) return sessions;
-    return sessions.filter((s) => {
+    if (!normalizedQuery) return archivableSessions;
+    return archivableSessions.filter((s) => {
       if ((s.title || "").toLowerCase().includes(normalizedQuery)) return true;
-      return s.messages.some((m) =>
-        (m.content || "").toLowerCase().includes(normalizedQuery)
+      return s.messages.some(
+        (m) =>
+          (m.content || "").toLowerCase().includes(normalizedQuery) ||
+          (m.rawPrompt || "").toLowerCase().includes(normalizedQuery)
       );
     });
-  }, [sessions, normalizedQuery]);
+  }, [archivableSessions, normalizedQuery]);
 
   const handleOpenWebItem = (item: WebWorkspaceItem) => {
+    cancelActiveGenerationIfRunning();
     setLoadingWorkspace(true);
     invoke("gemini_open_workspace_item", {
       itemJson: JSON.stringify(item),
@@ -122,6 +164,7 @@ export const HistoryDrawer: React.FC = () => {
   };
 
   const handleSelectGem = (gem: GeminiGemItem) => {
+    cancelActiveGenerationIfRunning();
     setLoadingWorkspace(true);
     createNewSession();
     setActiveGemTitle(gem.title);
@@ -136,6 +179,9 @@ export const HistoryDrawer: React.FC = () => {
   };
 
   const handleSwitchLocalSession = (sess: ChatSession) => {
+    if (sess.id !== currentSessionId) {
+      cancelActiveGenerationIfRunning();
+    }
     switchSession(sess.id);
     if (sess.webUrl) {
       invoke("gemini_open_url", { url: sess.webUrl }).catch(() => {});
@@ -196,7 +242,7 @@ export const HistoryDrawer: React.FC = () => {
             className={`tab-pill ${tab === "local" ? "active" : ""}`}
             onClick={() => setTab("local")}
           >
-            归档 ({sessions.length})
+            归档 ({archivableSessions.length})
           </button>
         </div>
 

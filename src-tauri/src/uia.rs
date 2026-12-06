@@ -11,7 +11,8 @@ mod imp {
     };
     use windows::Win32::UI::Accessibility::{
         CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomationElement,
-        IUIAutomationTextPattern, IUIAutomationTreeWalker, UIA_TextPatternId,
+        IUIAutomationTextPattern, IUIAutomationTreeWalker, UIA_DocumentControlTypeId,
+        UIA_TextPatternId, UIA_WindowControlTypeId,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         GetClassNameW, GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
@@ -137,8 +138,95 @@ mod imp {
                 }
             }
 
+            if is_focused_element_terminal() {
+                return true;
+            }
+
             false
         }
+    }
+
+    unsafe fn is_focused_element_terminal() -> bool {
+        let _com = ComGuard::new();
+        let Ok(uia): Result<IUIAutomation, _> =
+            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)
+                .or_else(|_| CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER))
+        else {
+            return false;
+        };
+
+        let Ok(focused) = uia.GetFocusedElement() else {
+            return false;
+        };
+
+        let walker = uia.ControlViewWalker().ok();
+        let root = uia.GetRootElement().ok();
+        let mut current = focused;
+
+        for depth in 0..=8 {
+            let ctrl_type = current.CurrentControlType().ok();
+            let cls = current
+                .CurrentClassName()
+                .map(|b| b.to_string().to_ascii_lowercase())
+                .unwrap_or_default();
+            if cls.contains("monaco-editor") {
+                return false;
+            }
+            if cls.contains("xterm") || cls.contains("terminal") || cls.contains("jediterm") {
+                return true;
+            }
+
+            let aid = current
+                .CurrentAutomationId()
+                .map(|b| b.to_string().to_ascii_lowercase())
+                .unwrap_or_default();
+            if aid.contains("xterm") || aid.contains("terminal") || aid.contains("jediterm") {
+                return true;
+            }
+
+            let is_top_or_doc = matches!(
+                ctrl_type,
+                Some(t) if t == UIA_WindowControlTypeId || t == UIA_DocumentControlTypeId
+            );
+            if !is_top_or_doc {
+                let name = current
+                    .CurrentName()
+                    .map(|b| b.to_string().trim().to_ascii_lowercase())
+                    .unwrap_or_default();
+                if name.contains("xterm")
+                    || name.contains("jediterm")
+                    || name == "terminal"
+                    || name.starts_with("terminal ")
+                    || name.starts_with("terminal:")
+                    || name.starts_with("terminal,")
+                    || name.starts_with("terminal -")
+                    || name.contains("integrated terminal")
+                {
+                    return true;
+                }
+            }
+
+            if ctrl_type == Some(UIA_WindowControlTypeId) || depth == 8 {
+                break;
+            }
+
+            let Some(ref w) = walker else {
+                break;
+            };
+            let Ok(parent) = w.GetParentElement(&current) else {
+                break;
+            };
+            if let Some(ref root_elem) = root {
+                if let Ok(is_root) = uia.CompareElements(&parent, root_elem) {
+                    if is_root.as_bool() {
+                        break;
+                    }
+                }
+            }
+            current = parent;
+        }
+
+        false
     }
 
     unsafe fn extract_text_from_element(elem: &IUIAutomationElement) -> Option<String> {
@@ -184,7 +272,7 @@ mod imp {
         let root = uia.GetRootElement().ok();
         let mut current = start.clone();
 
-        for _ in 0..6 {
+        for _ in 0..24 {
             let Ok(parent) = walker.GetParentElement(&current) else {
                 break;
             };

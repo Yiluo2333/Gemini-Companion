@@ -1,6 +1,15 @@
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { invoke } from "@tauri-apps/api/core";
-import ReactMarkdown from "react-markdown";
+import { useShallow } from "zustand/react/shallow";
+import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
@@ -32,7 +41,7 @@ import { useCompanionStore } from "../store/useCompanionStore";
 import { ChatMessage, GeminiCanvasData, NotebookPastChatItem } from "../types";
 import {
   exportSessionToMarkdown,
-   sanitizeFilename,
+  sanitizeFilename,
   saveImageWithDialog,
   saveTextWithDialog,
 } from "../utils/markdownExport";
@@ -42,8 +51,53 @@ const REMARK_PLUGINS = [remarkGfm, remarkMath];
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const REHYPE_PLUGINS: any[] = [
   [rehypeKatex, { throwOnError: false, strict: false }],
-  rehypeHighlight,
+  [rehypeHighlight, { detect: false, ignoreMissing: true }],
 ];
+
+const CODE_SPAN_OR_FENCE_RE =
+  /(^|\n)([ \t]*(`{3,}|~{3,})[^\n]*(?:\n[\s\S]*?(?:\n[ \t]*\3[ \t]*(?=\n|$)|$))?)|(`+)(?:(?!\4)[\s\S])*?\4/g;
+const CURRENCY_DOLLAR_GUARDED_RE =
+  /(\$\$|\\\$)|\$(?=\d[\d,.]*(?:\s|[kKmMbBtT]\b|[/.,;:!?)}\]\-]|$))/g;
+
+/**
+ * Pre-escape currency `$` (`/\$(?=\d[\d,.]*(?:\s|[kKmMbBtT]\b|[/.,;:!?)}\]\-]|$))/g` -> `\$`)
+ * outside fenced and inline code spans while preserving `$$` display math and already-escaped `\$`.
+ */
+function escapeCurrencyOutsideCode(markdown: string): string {
+  if (!markdown || !markdown.includes("$")) return markdown;
+  let result = "";
+  let lastIndex = 0;
+  CODE_SPAN_OR_FENCE_RE.lastIndex = 0;
+
+  let match: RegExpExecArray | null;
+  while ((match = CODE_SPAN_OR_FENCE_RE.exec(markdown)) !== null) {
+    const leadingNewlineLen = match[1] ? match[1].length : 0;
+    const codeStart = match.index + leadingNewlineLen;
+    if (codeStart > lastIndex) {
+      result += markdown
+        .slice(lastIndex, codeStart)
+        .replace(CURRENCY_DOLLAR_GUARDED_RE, (_full, keep: string | undefined) =>
+          keep ? keep : "\\$"
+        );
+    }
+    result += markdown.slice(codeStart, CODE_SPAN_OR_FENCE_RE.lastIndex);
+    lastIndex = CODE_SPAN_OR_FENCE_RE.lastIndex;
+  }
+
+  if (lastIndex < markdown.length) {
+    result += markdown
+      .slice(lastIndex)
+      .replace(CURRENCY_DOLLAR_GUARDED_RE, (_full, keep: string | undefined) =>
+        keep ? keep : "\\$"
+      );
+  }
+  return result;
+}
+
+const openExternalUrl = (url?: string) => {
+  if (!url) return;
+  invoke("open_external_url", { url }).catch(() => {});
+};
 
 const CodeBlockRenderer: React.FC<{
   className?: string;
@@ -83,6 +137,35 @@ const CodeBlockRenderer: React.FC<{
       </pre>
     </div>
   );
+};
+
+const MARKDOWN_COMPONENTS: Components = {
+  pre: ({ children }) => <>{children}</>,
+  a: ({ href, children }) => (
+    <a
+      href={href}
+      title={href ? `使用默认浏览器打开: ${href}` : undefined}
+      onClick={(e) => {
+        e.preventDefault();
+        openExternalUrl(href);
+      }}
+    >
+      {children}
+    </a>
+  ),
+  code: ({ className, children, ...props }) => {
+    const isBlock =
+      Boolean(className && className.includes("language-")) ||
+      String(children).includes("\n");
+    if (isBlock) {
+      return <CodeBlockRenderer className={className}>{children}</CodeBlockRenderer>;
+    }
+    return (
+      <code className={className} {...props}>
+        {children}
+      </code>
+    );
+  },
 };
 
 const LANG_EXT_MAP: Record<string, string> = {
@@ -198,10 +281,10 @@ const ChatMessageRow: React.FC<MessageRowProps> = memo(
     onToggleSpeak,
     onOpenLightbox,
   }) => {
-    const handleOpenExternal = (url?: string) => {
-      if (!url) return;
-      invoke("open_external_url", { url }).catch(() => {});
-    };
+    const preparedMarkdown = useMemo(
+      () => (msg.content ? escapeCurrencyOutsideCode(msg.content) : ""),
+      [msg.content]
+    );
 
     const handleQuickCopyImg = (e: React.MouseEvent, src: string) => {
       e.stopPropagation();
@@ -263,45 +346,14 @@ const ChatMessageRow: React.FC<MessageRowProps> = memo(
             <div style={{ color: "var(--md-text-muted)", fontSize: 12 }}>
               ✦ Gemini 正在思考并生成回复...
             </div>
-          ) : msg.content ? (
+          ) : preparedMarkdown ? (
             <div className="markdown-body">
               <ReactMarkdown
                 remarkPlugins={REMARK_PLUGINS}
                 rehypePlugins={REHYPE_PLUGINS}
-                components={{
-                  pre: ({ children }) => <>{children}</>,
-                  a: ({ href, children }) => (
-                    <a
-                      href={href}
-                      title={href ? `使用默认浏览器打开: ${href}` : undefined}
-                      onClick={(e) => {
-                        e.preventDefault();
-                        handleOpenExternal(href);
-                      }}
-                    >
-                      {children}
-                    </a>
-                  ),
-                  code: ({ className, children, ...props }) => {
-                    const isBlock =
-                      Boolean(className && className.includes("language-")) ||
-                      String(children).includes("\n");
-                    if (isBlock) {
-                      return (
-                        <CodeBlockRenderer className={className}>
-                          {children}
-                        </CodeBlockRenderer>
-                      );
-                    }
-                    return (
-                      <code className={className} {...props}>
-                        {children}
-                      </code>
-                    );
-                  },
-                }}
+                components={MARKDOWN_COMPONENTS}
               >
-                {msg.content}
+                {preparedMarkdown}
               </ReactMarkdown>
             </div>
           ) : null}
@@ -358,7 +410,7 @@ const ChatMessageRow: React.FC<MessageRowProps> = memo(
                       : cit.url || cit.title
                   }
                   onClick={() => {
-                    if (cit.url) handleOpenExternal(cit.url);
+                    if (cit.url) openExternalUrl(cit.url);
                   }}
                 >
                   <span className="citation-idx">[{cit.index ?? idx + 1}]</span>
@@ -384,11 +436,11 @@ const ChatMessageRow: React.FC<MessageRowProps> = memo(
                 <span>编辑重发</span>
               </button>
             )}
-            {msg.content && (
+            {(msg.content || msg.rawPrompt) && (
               <button
                 type="button"
                 className="msg-action-link"
-                onClick={() => onCopyText(msg.id, msg.content)}
+                onClick={() => onCopyText(msg.id, msg.content || msg.rawPrompt || "")}
               >
                 {copiedMsgId === msg.id ? <Check size={10} /> : <Copy size={10} />}
                 <span>{copiedMsgId === msg.id ? "已复制" : "复制"}</span>
@@ -468,7 +520,7 @@ interface ChatDrawerProps {
 
 export const ChatDrawer: React.FC<ChatDrawerProps> = ({ onRegenerate }) => {
   const {
-    sessions,
+    session,
     currentSessionId,
     isGenerating,
     expandDirection,
@@ -482,13 +534,35 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({ onRegenerate }) => {
     isSpeaking,
     speakingMsgId,
     setSpeakingState,
-    settings,
+    wideMode,
     updateSettings,
-  } = useCompanionStore();
+  } = useCompanionStore(
+    useShallow((s) => ({
+      session: s.sessions.find((x) => x.id === s.currentSessionId),
+      currentSessionId: s.currentSessionId,
+      isGenerating: s.isGenerating,
+      expandDirection: s.expandDirection,
+      isLoadingWorkspace: s.isLoadingWorkspace,
+      setLoadingWorkspace: s.setLoadingWorkspace,
+      setActiveDrawer: s.setActiveDrawer,
+      editUserMessageInComposer: s.editUserMessageInComposer,
+      setQuotedText: s.setQuotedText,
+      bumpFocusTick: s.bumpFocusTick,
+      setLightbox: s.setLightbox,
+      isSpeaking: s.isSpeaking,
+      speakingMsgId: s.speakingMsgId,
+      setSpeakingState: s.setSpeakingState,
+      wideMode: s.settings.wideMode,
+      updateSettings: s.updateSettings,
+    }))
+  );
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef<boolean>(true);
+  const isProgrammaticScrollRef = useRef<boolean>(false);
+  const programmaticScrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const instantScrollRafRef = useRef<number | null>(null);
   const prevMsgCountRef = useRef<number>(0);
 
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
@@ -500,7 +574,6 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({ onRegenerate }) => {
     y: number;
   } | null>(null);
 
-  const session = sessions.find((s) => s.id === currentSessionId);
   const messages = session?.messages || [];
   const pastChats = session?.pastChats || [];
   const isNotebookSubChat =
@@ -513,6 +586,69 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({ onRegenerate }) => {
   const userTurns = useMemo(
     () => messages.filter((m) => m.role === "user"),
     [messages]
+  );
+
+  const clearProgrammaticScrollGuard = useCallback(() => {
+    isProgrammaticScrollRef.current = false;
+    if (programmaticScrollTimerRef.current) {
+      clearTimeout(programmaticScrollTimerRef.current);
+      programmaticScrollTimerRef.current = null;
+    }
+    if (instantScrollRafRef.current !== null) {
+      cancelAnimationFrame(instantScrollRafRef.current);
+      instantScrollRafRef.current = null;
+    }
+  }, []);
+
+  const markSmoothProgrammaticScroll = useCallback((durationMs = 460) => {
+    isProgrammaticScrollRef.current = true;
+    if (instantScrollRafRef.current !== null) {
+      cancelAnimationFrame(instantScrollRafRef.current);
+      instantScrollRafRef.current = null;
+    }
+    if (programmaticScrollTimerRef.current) {
+      clearTimeout(programmaticScrollTimerRef.current);
+    }
+    programmaticScrollTimerRef.current = setTimeout(() => {
+      programmaticScrollTimerRef.current = null;
+      isProgrammaticScrollRef.current = false;
+    }, durationMs);
+  }, []);
+
+  const scrollInstantToBottom = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    isProgrammaticScrollRef.current = true;
+    el.scrollTop = el.scrollHeight;
+    if (!programmaticScrollTimerRef.current) {
+      if (instantScrollRafRef.current !== null) {
+        cancelAnimationFrame(instantScrollRafRef.current);
+      }
+      instantScrollRafRef.current = requestAnimationFrame(() => {
+        instantScrollRafRef.current = null;
+        if (!programmaticScrollTimerRef.current) {
+          isProgrammaticScrollRef.current = false;
+        }
+      });
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
+      clearProgrammaticScrollGuard();
+    };
+  }, [clearProgrammaticScrollGuard]);
+
+  const armWorkspaceTimeout = useCallback(
+    (ms = 5000) => {
+      if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
+      syncTimerRef.current = setTimeout(() => {
+        syncTimerRef.current = null;
+        setLoadingWorkspace(false);
+      }, ms);
+    },
+    [setLoadingWorkspace]
   );
 
   // Auto-fetch pastChats when opening a Notebook session
@@ -532,10 +668,9 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({ onRegenerate }) => {
           notebookTitle: session.notebookTitle || session.title,
         }),
       }).catch(() => setLoadingWorkspace(false));
-      if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
-      syncTimerRef.current = setTimeout(() => setLoadingWorkspace(false), 5500);
+      armWorkspaceTimeout(5500);
     }
-  }, [session, messages.length, pastChats.length, setLoadingWorkspace]);
+  }, [session, messages.length, pastChats.length, setLoadingWorkspace, armWorkspaceTimeout]);
 
   const handleManualSyncNotebookChats = () => {
     if (!session) return;
@@ -546,48 +681,72 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({ onRegenerate }) => {
         notebookTitle: session.notebookTitle || session.title,
       }),
     }).catch(() => setLoadingWorkspace(false));
-    if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
-    syncTimerRef.current = setTimeout(() => setLoadingWorkspace(false), 5500);
+    armWorkspaceTimeout(5500);
   };
 
   // Smart stick-to-bottom (< 42px threshold prevents scroll hijacking when reading upward)
   const handleScroll = () => {
     const el = scrollRef.current;
     if (!el) return;
+    if (selectionQuoteBar) setSelectionQuoteBar(null);
+
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (isProgrammaticScrollRef.current) {
+      if (dist < 16) {
+        stickToBottomRef.current = true;
+        setShowScrollBottomBtn(false);
+      }
+      return;
+    }
+
     const atBottom = dist < 42;
     stickToBottomRef.current = atBottom;
     setShowScrollBottomBtn(!atBottom && messages.length > 0);
-    if (selectionQuoteBar) setSelectionQuoteBar(null);
   };
 
-  const scrollToBottomNow = (smooth = false) => {
-    const el = scrollRef.current;
-    if (!el) return;
-    stickToBottomRef.current = true;
-    setShowScrollBottomBtn(false);
-    el.scrollTo({
-      top: el.scrollHeight,
-      behavior: smooth ? "smooth" : "auto",
-    });
+  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (e.deltaY < 0) {
+      clearProgrammaticScrollGuard();
+    }
   };
 
-  useEffect(() => {
+  const scrollToBottomNow = useCallback(
+    (smooth = false) => {
+      const el = scrollRef.current;
+      if (!el) return;
+      stickToBottomRef.current = true;
+      setShowScrollBottomBtn(false);
+      if (smooth) {
+        markSmoothProgrammaticScroll(460);
+        el.scrollTo({
+          top: el.scrollHeight,
+          behavior: "smooth",
+        });
+      } else {
+        scrollInstantToBottom();
+      }
+    },
+    [markSmoothProgrammaticScroll, scrollInstantToBottom]
+  );
+
+  // Synchronous layout-phase instant scroll while streaming so deltas never lag or un-stick
+  useLayoutEffect(() => {
     const countIncreased = messages.length > prevMsgCountRef.current;
     prevMsgCountRef.current = messages.length;
     if (countIncreased) {
       stickToBottomRef.current = true;
     }
     if (stickToBottomRef.current) {
-      scrollToBottomNow(false);
+      setShowScrollBottomBtn(false);
+      scrollInstantToBottom();
     }
-  }, [messages, isGenerating]);
+  }, [messages, isGenerating, scrollInstantToBottom]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     stickToBottomRef.current = true;
     setShowScrollBottomBtn(false);
-    scrollToBottomNow(false);
-  }, [currentSessionId]);
+    scrollInstantToBottom();
+  }, [currentSessionId, scrollInstantToBottom]);
 
   const handleCopyText = useCallback((msgId: string, content: string) => {
     navigator.clipboard.writeText(content);
@@ -639,11 +798,12 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({ onRegenerate }) => {
   };
 
   const handleToggleWideMode = () => {
-    updateSettings({ wideMode: !settings.wideMode, customPanelSize: null });
+    updateSettings({ wideMode: !wideMode, customPanelSize: null });
   };
 
   const handleOpenPastChat = (pc: NotebookPastChatItem) => {
     setLoadingWorkspace(true);
+    armWorkspaceTimeout(5000);
     invoke("gemini_open_workspace_item", {
       itemJson: JSON.stringify({
         action: "open_past_chat",
@@ -658,6 +818,7 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({ onRegenerate }) => {
   const handleBackToNotebookOverview = () => {
     if (!session) return;
     setLoadingWorkspace(true);
+    armWorkspaceTimeout(5000);
     invoke("gemini_open_workspace_item", {
       itemJson: JSON.stringify({
         action: "return_notebook_overview",
@@ -696,13 +857,17 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({ onRegenerate }) => {
       )
     );
     const rawTop = rangeRect.top - stageRect.top - 32;
-    const y = rawTop < 6 ? Math.min(stageRect.height - 34, rangeRect.bottom - stageRect.top + 6) : rawTop;
+    const y =
+      rawTop < 6
+        ? Math.min(stageRect.height - 34, rangeRect.bottom - stageRect.top + 6)
+        : rawTop;
     setSelectionQuoteBar({ text: raw.slice(0, 600), x, y });
   };
 
   const jumpToTurn = (msgId: string) => {
     const el = document.getElementById(`msg-${msgId}`);
     if (el) {
+      clearProgrammaticScrollGuard();
       stickToBottomRef.current = false;
       el.scrollIntoView({ behavior: "smooth", block: "start" });
     }
@@ -770,13 +935,13 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({ onRegenerate }) => {
 
           <button
             type="button"
-            className={`pill-btn ${settings.wideMode ? "active" : ""}`}
+            className={`pill-btn ${wideMode ? "active" : ""}`}
             style={{ height: 22, fontSize: 10.5, padding: "0 7px" }}
             onClick={handleToggleWideMode}
             title="一键切换宽屏 / 紧凑阅读尺寸 (Ctrl+Shift+M，亦可拖拽面板边缘自由缩放)"
           >
-            {settings.wideMode ? <Minimize2 size={10.5} /> : <Maximize2 size={10.5} />}
-            <span>{settings.wideMode ? "紧凑" : "宽屏"}</span>
+            {wideMode ? <Minimize2 size={10.5} /> : <Maximize2 size={10.5} />}
+            <span>{wideMode ? "紧凑" : "宽屏"}</span>
           </button>
 
           {messages.length > 0 && (
@@ -814,6 +979,7 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({ onRegenerate }) => {
           ref={scrollRef}
           data-no-drag="true"
           onScroll={handleScroll}
+          onWheel={handleWheel}
           onMouseUp={handleChatMouseUp}
         >
           {isLoadingWorkspace && (

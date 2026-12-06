@@ -1,4 +1,5 @@
 import React, { useRef, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { ingestFilesIntoStore, useCompanionStore } from "../store/useCompanionStore";
 import { useWindowDrag } from "../utils/useWindowDrag";
 import { ContextMenu } from "./ContextMenu";
@@ -45,7 +46,8 @@ export const FloatingStar: React.FC<FloatingStarProps> = ({
   onQuickPasteAsk,
 }) => {
   const {
-    settings,
+    starSize,
+    starOpacity,
     isGenerating,
     hasUnreadCompletion,
     dockedSide,
@@ -54,7 +56,20 @@ export const FloatingStar: React.FC<FloatingStarProps> = ({
     setContextMenuOpen,
     expandDirection,
     expandHorizontal,
-  } = useCompanionStore();
+  } = useCompanionStore(
+    useShallow((s) => ({
+      starSize: s.settings.starSize,
+      starOpacity: s.settings.starOpacity,
+      isGenerating: s.isGenerating,
+      hasUnreadCompletion: s.hasUnreadCompletion,
+      dockedSide: s.dockedSide,
+      starOffset: s.starOffset,
+      contextMenuOpen: s.contextMenuOpen,
+      setContextMenuOpen: s.setContextMenuOpen,
+      expandDirection: s.expandDirection,
+      expandHorizontal: s.expandHorizontal,
+    }))
+  );
 
   const [dragHover, setDragHover] = useState(false);
   const hoverExpandTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -110,7 +125,7 @@ export const FloatingStar: React.FC<FloatingStarProps> = ({
   };
 
   if (contextMenuOpen) {
-    const starBox = settings.starSize + 18;
+    const starBox = starSize + 18;
     const fallbackOffsetX =
       expandHorizontal === "left" ? STAGE_WIDTH - starBox : 0;
     const fallbackOffsetY =
@@ -121,11 +136,11 @@ export const FloatingStar: React.FC<FloatingStarProps> = ({
 
     const starLeft = Math.max(
       0,
-      Math.min(STAGE_WIDTH - settings.starSize, Math.round(resolvedOffsetX + 9))
+      Math.min(STAGE_WIDTH - starSize, Math.round(resolvedOffsetX + 9))
     );
     const starTop = Math.max(
       0,
-      Math.min(STAGE_HEIGHT - settings.starSize, Math.round(resolvedOffsetY + 9))
+      Math.min(STAGE_HEIGHT - starSize, Math.round(resolvedOffsetY + 9))
     );
 
     const subSide: "left" | "right" =
@@ -140,7 +155,7 @@ export const FloatingStar: React.FC<FloatingStarProps> = ({
         : Math.max(
             8,
             Math.min(
-              starLeft + settings.starSize + 6,
+              starLeft + starSize + 6,
               STAGE_WIDTH - PRIMARY_MENU_WIDTH - SUBMENU_SPAN - 8
             )
           );
@@ -151,7 +166,7 @@ export const FloatingStar: React.FC<FloatingStarProps> = ({
           left: `${Math.round(menuLeft)}px`,
           bottom: `${Math.max(
             8,
-            Math.min(STAGE_HEIGHT - (starTop + settings.starSize), 64)
+            Math.min(STAGE_HEIGHT - (starTop + starSize), 64)
           )}px`,
         }
       : {
@@ -174,8 +189,8 @@ export const FloatingStar: React.FC<FloatingStarProps> = ({
             isGenerating ? "generating" : ""
           }`}
           style={{
-            width: `${settings.starSize}px`,
-            height: `${settings.starSize}px`,
+            width: `${starSize}px`,
+            height: `${starSize}px`,
             left: `${starLeft}px`,
             top: `${starTop}px`,
           }}
@@ -185,7 +200,7 @@ export const FloatingStar: React.FC<FloatingStarProps> = ({
             onExpand();
           }}
         >
-          <GeminiStarSvg size={settings.starSize} className="star-svg" />
+          <GeminiStarSvg size={starSize} className="star-svg" />
         </button>
 
         <div className="collapsed-ctx-menu-slot" style={menuPosStyle}>
@@ -223,13 +238,13 @@ export const FloatingStar: React.FC<FloatingStarProps> = ({
           dragHover ? "drag-hover" : ""
         }`}
         style={{
-          width: `${settings.starSize}px`,
-          height: `${settings.starSize}px`,
-          opacity: dragHover ? 1 : settings.starOpacity,
+          width: `${starSize}px`,
+          height: `${starSize}px`,
+          opacity: dragHover ? 1 : starOpacity,
         }}
         {...dragHandlers}
       >
-        <GeminiStarSvg size={settings.starSize} className="star-svg" />
+        <GeminiStarSvg size={starSize} className="star-svg" />
         {hasUnreadCompletion && <span className="unread-dot" />}
       </button>
     </div>
